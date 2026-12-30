@@ -4,9 +4,12 @@
 *.pdb
 
 # Generated knowledge graph
-graphify-out/
+/graphify-out/
 
 # Editor / OS noise
 .DS_Store
+Thumbs.db
+*.swp
+*~
 .idea/
 .vscode/
