@@ -1,0 +1,56 @@
+# Tiepoint — Project Agent Instructions
+
+Pure-Rust real-time 830-hole (MB-102) breadboard electronics simulator with a strict one-way 3-crate architecture: `sim-protocol` -> `core-mna` / `host-app`.
+
+## On-Demand Specification Docs
+
+Do NOT load all docs at once (they exceed 100 KB). Read only the targeted section needed for the current task, or delegate extraction to `@spec-researcher`:
+
+- `docs/RULES.md` — Crate boundaries, pure-Rust rules, lock-free/zero-alloc threading invariants, numerical invariants, `wgpu`/SDF laws, error handling, and lint standards.
+- `docs/SCHEMA.md` — `GenEntityId`, `SubPartId`, `PickId`, `TopologyEpoch`, `NetId`, `HoleCoord`, `BlueprintState`, `.bbsim` (`SceneFileV1`), and the 5 lock-free Host-Core channels.
+- `docs/SPEC.md` — Spatial-to-netlist order, hot-plugging micro-ramps and island merges/splits, `TR-BDF2`, 3-point quadrature, `Dual`/`Dual2`, `DEVpnjlim`, 3-tier recovery, device/instrument models, SDF rendering.
+- `docs/SPRINT_PLAN.md` — 3-phase / 6-sprint roadmap, deliverables, and quantitative acceptance criteria.
+
+## Non-Negotiable Invariants
+
+1. **One-Way Crate Separation**:
+   - `sim-protocol`: identity types, 5-channel contracts, `PickPrimitive` / `SdfShape2D`, `.bbsim` schema. No GUI, GPU, HTTP, or linear algebra deps.
+   - `core-mna`: depends only on `sim-protocol` and pure-Rust numeric crates (`faer` with `default-features = false`). Never import `winit`, `wgpu`, or `egui`.
+   - `host-app`: window, `BlueprintState`, spatial-to-netlist compiler, `wgpu` 2D SDF renderer, CPU hit-testing, `egui`/`egui_tiles`, HTTP client, worker lifecycle.
+2. **Pure Rust Runtime**: Zero third-party C/C++/Fortran solver or TLS libs (no OpenBLAS, C LAPACK, `libngspice.so`, `openssl-sys`, `native-tls`, or `cc-rs` native builds). HTTP uses pure-Rust TLS (e.g., `ureq` + `rustls`, `default-features = false`). `ngspice` is allowed only as an offline CLI test oracle inside `cargo test`.
+3. **Zero Blocking Locks Across Host-Core**: Never use `Mutex`, `RwLock`, `Condvar`, or heap-allocating `mpsc` between Host and Core. Use the 5 lock-free channels (`rtrb`, `#[repr(C, align(64))]` `AtomicU64` slots verified by `const assert!`, triple buffer, heap-boxed `LocalCompactionRing`). Always validate `GenEntityId` and drop packets where `epoch < current_host_epoch`.
+4. **Zero Heap Allocation in Hot Loops**: No allocations in `core-mna` timestep loops (`N <= 24`: static pre-allocated arrays; `N >= 25`: sequential `faer` `Par::Seq` over pre-allocated `dyn_stack::MemBuffer`). In `host-app`, reuse pre-allocated GPU buffers via `Queue::write_buffer`.
+5. **Physics & Numerical Purity**:
+   - `u128` femtosecond master clock (`f64` only for local `dt` and offsets).
+   - Gauge-invariant branch states `(Q_C, dV_C, I_C)` and `(Phi_L, I_L, V_L)`; charge/flux-conserving `TR-BDF2` (never `C(V) * dV/dt`).
+   - Stack `Dual` (16 B) / `Dual2` (24 B) with analytic `softplus`; standard SPICE `DEVpnjlim` for `V_ref <= 0`; simultaneous current+charge evaluation at `V_lim` with first-order Taylor tangent projection (`lambda = 1.0` whenever clamped; reject convergence while `|V_hat - V_lim| > vntol`).
+   - Place `Gmin` across two-terminal device/junction branches (not every node to 0 V). Attach `C_adj` only intra-island after Union-Find. Cold-Start (`Q = 0`, `Phi = 0`) without static `.op`.
+6. **`wgpu` & SDF Parity**:
+   - Render board/components/wires via `wgpu` 2D SDF; reserve `egui`/`egui_tiles` for panels/inspectors/instruments.
+   - GPU `#[repr(C)]` structs derive `bytemuck::Pod, bytemuck::Zeroable`, use explicit `_pad` fields, and pass `const assert!(size_of::<T>() % 16 == 0)`.
+   - Bezier wires enforce 3 laws: `cull_mode: None` + `Depth32Float`/`Depth24Plus`, back-to-front `z` with `DepthCompare::Less` + `depth_write_enabled = true`, and `discard` when `alpha == 0.0`. Keep WGSL and CPU `PickPrimitive` SDF formulas identical, including collinear and `P0 == P2` / `P1 == P0` guards.
+7. **Errors, `unsafe`, & Scope**: No `unwrap()`/`expect()` on production paths; isolate solver failure into `IslandStatus::FaultPaused`. Manual `unsafe` forbidden unless strictly unavoidable with `// SAFETY:` proof. No speculative cross-domain physics traits, plugin DLLs, GPU compute solvers, or offscreen GPU picking during MVP.
+
+## Verification Commands
+
+Run these (or invoke `@rust-verifier` / `/verify`) before completing changes:
+
+- `cargo fmt --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace`
+- `cargo tree --workspace` (verify crate purity and zero C/TLS deps)
+
+## Project Subagents & Commands
+
+- `@spec-researcher` — extracts targeted formulas, structs, and acceptance criteria from `docs/`.
+- `@physics-auditor` — audits `sim-protocol` and `core-mna` against `docs/RULES.md` Sections 1–3.
+- `@graphics-auditor` — audits `host-app` and `sim-protocol` against `docs/RULES.md` Section 4.
+- `@rust-verifier` — runs fmt, clippy, tests, and `cargo tree` checks.
+- `/sprint <1..6>` — plan implementation for a specific sprint.
+- `/verify` — run the full Rust verification suite.
+- `/audit-invariants [physics|graphics|all]` — audit code against `RULES.md`.
+
+## Local Toolchain Notes
+
+- Installed: `rustc 1.100.1`, `cargo 1.100.1`, `rustfmt`, `clippy`.
+- Not yet installed: `rust-analyzer` (optional LSP) and `ngspice` (needed for Sprint 2 oracle tests).
