@@ -1,22 +1,39 @@
 //! MNA physics engine.
 //!
-//! Stage 1.2–1.3 provides the `u128` femtosecond clock, the pre-allocated
-//! `BreakpointQueue`, stack auto-diff types (`Dual` / `Dual2`), and the
+//! Stage 1.2–1.4 provides the `u128` femtosecond clock, the pre-allocated
+//! `BreakpointQueue`, stack auto-diff types (`Dual` / `Dual2`), the
 //! zero-allocation `HybridLinearWorkspace` (`StaticDense` for `N <= 24`,
-//! sequential `faer` `Par::Seq` for `N >= 25`). The `TR-BDF2` integrator
-//! arrives next.
+//! sequential `faer` `Par::Seq` for `N >= 25`), gauge-invariant branch states,
+//! basic linear/reactive device models with zero-extra-node contact resistance
+//! folding, and the conservative `TR-BDF2` / `BDF-1` `MnaIsland` integrator
+//! with quadratic Dense Output and Cold-Start supply ramping.
 
 pub mod autodiff;
 pub mod breakpoints;
+pub mod devices;
+pub mod island;
 pub mod linear;
+pub mod state;
 pub mod time;
 
 pub use autodiff::{Dual, Dual2};
 pub use breakpoints::{BreakpointError, BreakpointQueue};
+pub use devices::{
+    DeviceInstance, IntegrationStage, MIN_RESISTOR_OHM, POT_ALPHA_MAX, POT_ALPHA_MIN,
+    POT_MIN_END_OHM, StampContext, eval_capacitor_branch, eval_inductor_branch,
+    potentiometer_ydelta_conductances, stamp_linear_conductance,
+};
+pub use island::{
+    BatteryHandle, InductorHandle, IslandBuilder, IslandConfig, IslandStepError, MnaIsland,
+    StepOutcome, compute_conservative_lte_ratio,
+};
 pub use linear::{HybridLinearWorkspace, LinearSolveError, MAX_STATIC_MNA_DIM, SINGULAR_PIVOT_EPS};
 pub use sim_protocol as protocol;
+pub use state::{CapacitorBranchState, InductorBranchState};
 pub use time::{
-    ABSTOL_I, ABSTOL_RATE_LMECH, ABSTOL_RATE_PHI, ABSTOL_RATE_Q, CHGTOL, DT_MAX_FS, DT_MIN_FS,
-    FS_PER_SEC, FemtoClock, RELTOL, TR_BDF2_GAMMA, TR_BDF2_JACOBIAN_SCALE, VNTOL, dt_fs_to_sec,
+    ABSTOL_I, ABSTOL_RATE_LMECH, ABSTOL_RATE_PHI, ABSTOL_RATE_Q, CHGTOL,
+    DEFAULT_BDF1_REFRESH_DT_FS, DEFAULT_CSHUNT_F, DEFAULT_STARTUP_RAMP_FS, DT_MAX_FS, DT_MIN_FS,
+    FLOAT_PIN_GMIN, FS_PER_SEC, FemtoClock, NOMINAL_BRANCH_GMIN, RELTOL, TR_BDF2_C_GAMMA,
+    TR_BDF2_C0, TR_BDF2_C1, TR_BDF2_GAMMA, TR_BDF2_JACOBIAN_SCALE, VNTOL, dt_fs_to_sec,
     dt_sec_to_fs_clamped, raised_cosine,
 };

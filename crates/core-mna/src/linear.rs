@@ -396,8 +396,11 @@ impl HybridLinearWorkspace {
         }
     }
 
-    /// Returns the active RHS / solution slice of exact length `self.dim()`.
-    pub fn solution(&self) -> &[f64] {
+    /// Returns the active RHS slice of exact length `self.dim()`.
+    ///
+    /// Use this before [`Self::solve_in_place`] to inspect residual vector `-F(x_hat)`
+    /// because solving overwrites the RHS buffer in place with `delta_x`.
+    pub fn rhs_slice(&self) -> &[f64] {
         match self {
             Self::StaticDense { dim, rhs_buf, .. } => &rhs_buf[..*dim],
             Self::FaerPreallocated { dim, rhs, .. } => rhs.try_as_col_major().map_or(&[], |c| {
@@ -405,6 +408,11 @@ impl HybridLinearWorkspace {
                 &s[..s.len().min(*dim)]
             }),
         }
+    }
+
+    /// Returns the active RHS / solution slice of exact length `self.dim()`.
+    pub fn solution(&self) -> &[f64] {
+        self.rhs_slice()
     }
 
     /// Solves `A * x = b` in place using `PA = LU` with row partial pivoting,
@@ -717,6 +725,7 @@ mod tests {
         assert_eq!(ws2.rhs_get(1), 0.0);
         // Inject current leaving node 0 -> V0 = -2 V, V1 = -1 V.
         ws2.stamp_current(Some(0), None, 1.0);
+        assert_eq!(ws2.rhs_slice(), &[-1.0, 0.0]);
         assert!(ws2.solve_in_place().is_ok());
         assert!((ws2.solution()[0] + 2.0).abs() <= 1e-15);
         assert!((ws2.solution()[1] + 1.0).abs() <= 1e-15);

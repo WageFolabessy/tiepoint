@@ -46,6 +46,30 @@ pub const TR_BDF2_GAMMA: f64 = 0.58578643762690495120_f64;
 #[allow(clippy::excessive_precision)]
 pub const TR_BDF2_JACOBIAN_SCALE: f64 = 3.41421356237309504880_f64;
 
+/// TR-BDF2 Stage-2 BDF2 coefficient `c1 = (2 - gamma) / (1 - gamma) = 2 + sqrt(2)`.
+pub const TR_BDF2_C1: f64 = TR_BDF2_JACOBIAN_SCALE;
+
+/// TR-BDF2 Stage-2 BDF2 coefficient `c0 = (1 - gamma) / gamma = sqrt(2) / 2`.
+pub const TR_BDF2_C0: f64 = std::f64::consts::FRAC_1_SQRT_2;
+
+/// TR-BDF2 Stage-2 BDF2 coefficient `c_gamma = -1 / (gamma * (1 - gamma)) = -(c1 + c0)`.
+pub const TR_BDF2_C_GAMMA: f64 = -(TR_BDF2_C1 + TR_BDF2_C0);
+
+/// Default Cold-Start raised-cosine supply ramp duration: 20 us.
+pub const DEFAULT_STARTUP_RAMP_FS: u64 = 20_000_000_000;
+
+/// Default single BDF-1 refresh micro-step cap: 0.1 us.
+pub const DEFAULT_BDF1_REFRESH_DT_FS: u64 = 100_000_000;
+
+/// Default baseline node-to-local-ground shunt capacitance: 0.5 pF.
+pub const DEFAULT_CSHUNT_F: f64 = 0.5e-12;
+
+/// Nominal regularization conductance placed across two-terminal device branches (S).
+pub const NOMINAL_BRANCH_GMIN: f64 = 1e-12;
+
+/// Diagonal regularization conductance placed only on explicitly floating single pins (S).
+pub const FLOAT_PIN_GMIN: f64 = 1e-12;
+
 /// Monotonic `u128` femtosecond master clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FemtoClock {
@@ -199,6 +223,17 @@ mod tests {
         );
         assert!((TR_BDF2_GAMMA - (2.0 - std::f64::consts::SQRT_2)).abs() <= f64::EPSILON);
         assert!((TR_BDF2_JACOBIAN_SCALE - (2.0 + std::f64::consts::SQRT_2)).abs() <= f64::EPSILON);
+        assert_eq!(TR_BDF2_C1, TR_BDF2_JACOBIAN_SCALE);
+        let expected_c0 = (1.0 - TR_BDF2_GAMMA) / TR_BDF2_GAMMA;
+        assert!((TR_BDF2_C0 - expected_c0).abs() <= 4.0 * f64::EPSILON);
+        let expected_c_gamma = -1.0 / (TR_BDF2_GAMMA * (1.0 - TR_BDF2_GAMMA));
+        assert!((TR_BDF2_C_GAMMA - expected_c_gamma).abs() <= 4.0 * f64::EPSILON);
+        assert!((TR_BDF2_C1 + TR_BDF2_C_GAMMA + TR_BDF2_C0).abs() <= 4.0 * f64::EPSILON);
+        assert_eq!(DEFAULT_STARTUP_RAMP_FS, 20_000_000_000);
+        assert_eq!(DEFAULT_BDF1_REFRESH_DT_FS, 100_000_000);
+        assert_eq!(DEFAULT_CSHUNT_F, 0.5e-12);
+        assert_eq!(NOMINAL_BRANCH_GMIN, 1e-12);
+        assert_eq!(FLOAT_PIN_GMIN, 1e-12);
     }
 
     #[test]
