@@ -1,0 +1,12 @@
+[package]
+name = "host-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sim-protocol.workspace = true
+bytemuck.workspace = true

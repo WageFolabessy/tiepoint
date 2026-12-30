@@ -31,6 +31,10 @@ Do NOT load all docs at once (they exceed 100 KB). Read only the targeted sectio
    - Bezier wires enforce 3 laws: `cull_mode: None` + `Depth32Float`/`Depth24Plus`, back-to-front `z` with `DepthCompare::Less` + `depth_write_enabled = true`, and `discard` when `alpha == 0.0`. Keep WGSL and CPU `PickPrimitive` SDF formulas identical, including collinear and `P0 == P2` / `P1 == P0` guards.
 7. **Errors, `unsafe`, & Scope**: No `unwrap()`/`expect()` on production paths; isolate solver failure into `IslandStatus::FaultPaused`. Manual `unsafe` forbidden unless strictly unavoidable with `// SAFETY:` proof. No speculative cross-domain physics traits, plugin DLLs, GPU compute solvers, or offscreen GPU picking during MVP.
 
+## Live API Verification
+
+- Before writing code against fast-moving Rust crate APIs (`faer 0.21`, `wgpu 24`, `winit 0.30`, `egui 0.31`, `egui_tiles`, `rtrb`, `ureq`), verify exact signatures via `context7` or `parallel-search` (`docs.rs`) instead of guessing from older versions.
+
 ## Verification Commands
 
 Run these (or invoke `@rust-verifier` / `/verify`) before completing changes:
@@ -52,5 +56,4 @@ Run these (or invoke `@rust-verifier` / `/verify`) before completing changes:
 
 ## Local Toolchain Notes
 
-- Installed: `rustc 1.100.1`, `cargo 1.100.1`, `rustfmt`, `clippy`.
-- Not yet installed: `rust-analyzer` (optional LSP) and `ngspice` (needed for Sprint 2 oracle tests).
+- Installed: `rustc 1.100.1`, `cargo 1.100.1`, `rustfmt`, `clippy`, `rust-analyzer 1.100.1`, `ngspice-42`, `pkg-config 1.8.1`.
