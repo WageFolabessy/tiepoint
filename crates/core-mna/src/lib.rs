@@ -1,11 +1,12 @@
 //! MNA physics engine.
 //!
-//! Stage 1.2–1.4 provides the `u128` femtosecond clock, the pre-allocated
+//! Sprint 1 provides the `u128` femtosecond clock, the pre-allocated
 //! `BreakpointQueue`, stack auto-diff types (`Dual` / `Dual2`), the
 //! zero-allocation `HybridLinearWorkspace` (`StaticDense` for `N <= 24`,
 //! sequential `faer` `Par::Seq` for `N >= 25`), gauge-invariant branch states,
-//! basic linear/reactive device models with zero-extra-node contact resistance
-//! folding, and the conservative `TR-BDF2` / `BDF-1` `MnaIsland` integrator
+//! linear/reactive and single-junction semiconductor device models (silicon
+//! diode, Zener, LED) with bidirectional `DEVpnjlim` and Taylor tangent
+//! projection, and the conservative `TR-BDF2` / `BDF-1` `MnaIsland` integrator
 //! with quadratic Dense Output and Cold-Start supply ramping.
 
 pub mod autodiff;
@@ -13,6 +14,7 @@ pub mod breakpoints;
 pub mod devices;
 pub mod island;
 pub mod linear;
+pub mod semiconductor;
 pub mod state;
 pub mod time;
 
@@ -20,14 +22,20 @@ pub use autodiff::{Dual, Dual2};
 pub use breakpoints::{BreakpointError, BreakpointQueue};
 pub use devices::{
     DeviceInstance, IntegrationStage, MIN_RESISTOR_OHM, POT_ALPHA_MAX, POT_ALPHA_MIN,
-    POT_MIN_END_OHM, StampContext, eval_capacitor_branch, eval_inductor_branch,
+    POT_MIN_END_OHM, StampContext, VoltageWaveform, eval_capacitor_branch, eval_inductor_branch,
     potentiometer_ydelta_conductances, stamp_linear_conductance,
 };
 pub use island::{
-    BatteryHandle, InductorHandle, IslandBuilder, IslandConfig, IslandStepError, MnaIsland,
-    StepOutcome, compute_conservative_lte_ratio,
+    BatteryHandle, DiodeHandle, InductorHandle, IslandBuilder, IslandConfig, IslandStepError,
+    MnaIsland, StepOutcome, compute_conservative_lte_ratio,
 };
 pub use linear::{HybridLinearWorkspace, LinearSolveError, MAX_STATIC_MNA_DIM, SINGULAR_PIVOT_EPS};
+pub use semiconductor::{
+    DEFAULT_XTI, DiodeModelParams, K_BOLTZMANN, LedColor, PNJLIM_ZERO_REF_FLOOR, PnjlimResult,
+    Q_ELECTRON, SI_BANDGAP_EV, T_NOM_K, VT_NOM, eval_diode_intrinsic, junction_vcrit,
+    led_emission_intensity, pnjlim_bidirectional, poon_gummel_depletion_charge,
+    poon_gummel_depletion_charge_and_cap, scale_saturation_current, thermal_voltage_vt,
+};
 pub use sim_protocol as protocol;
 pub use state::{CapacitorBranchState, InductorBranchState};
 pub use time::{

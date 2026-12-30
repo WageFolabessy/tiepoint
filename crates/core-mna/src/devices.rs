@@ -7,10 +7,18 @@
 //! - Auxiliary branch current `i_aux`: defined flowing from `pos` to `neg`
 //!   inside the branch (`+i_aux` leaves `pos`, `-i_aux` leaves `neg`).
 
+use std::f64::consts::TAU;
+
+use sim_protocol::GenEntityId;
+
 use crate::autodiff::Dual;
 use crate::linear::HybridLinearWorkspace;
+use crate::semiconductor::{
+    DiodeModelParams, T_NOM_K, eval_diode_intrinsic, junction_vcrit, pnjlim_bidirectional,
+    scale_saturation_current, thermal_voltage_vt,
+};
 use crate::state::{CapacitorBranchState, InductorBranchState};
-use crate::time::raised_cosine;
+use crate::time::{FemtoClock, raised_cosine};
 
 /// Lower floor for folded resistor resistance (Ohm) to keep conductance finite.
 pub const MIN_RESISTOR_OHM: f64 = 1e-6;
@@ -35,10 +43,101 @@ pub enum IntegrationStage {
     Bdf1 { alpha_bdf1: f64 },
 }
 
-/// Basic linear and reactive device variants for Stage 1.4.
-///
-/// Stage 1.5 extends this enum with nonlinear semiconductor variants referencing
-/// `cap_states` slots for charge-conserving junction capacitance.
+/// Stack-only voltage source waveform profiles (zero heap allocation).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VoltageWaveform {
+    ColdStartDc {
+        v_nom: f64,
+    },
+    Sinusoid {
+        v_dc: f64,
+        v_amp: f64,
+        freq_hz: f64,
+        phase_rad: f64,
+        apply_startup_ramp: bool,
+    },
+    PiecewiseStep {
+        v_initial: f64,
+        v_final: f64,
+        t_start_fs: u128,
+        t_rise_fs: u64,
+    },
+}
+
+impl VoltageWaveform {
+    /// Evaluates the source open-circuit voltage at `t_base_fs + substep_offset_fs`.
+    #[inline]
+    pub fn eval(
+        self,
+        t_base_fs: u128,
+        substep_offset_fs: f64,
+        cold_start_t0_fs: u128,
+        startup_ramp_fs: u64,
+    ) -> f64 {
+        match self {
+            Self::ColdStartDc { v_nom } => {
+                v_nom
+                    * raised_cosine(
+                        t_base_fs,
+                        substep_offset_fs,
+                        cold_start_t0_fs,
+                        startup_ramp_fs,
+                    )
+            }
+            Self::Sinusoid {
+                v_dc,
+                v_amp,
+                freq_hz,
+                phase_rad,
+                apply_startup_ramp,
+            } => {
+                let t_rel =
+                    FemtoClock::relative_offset_sec(t_base_fs, cold_start_t0_fs, substep_offset_fs);
+                let raw = v_dc + v_amp * (TAU * freq_hz * t_rel + phase_rad).sin();
+                if apply_startup_ramp {
+                    raw * raised_cosine(
+                        t_base_fs,
+                        substep_offset_fs,
+                        cold_start_t0_fs,
+                        startup_ramp_fs,
+                    )
+                } else {
+                    raw
+                }
+            }
+            Self::PiecewiseStep {
+                v_initial,
+                v_final,
+                t_start_fs,
+                t_rise_fs,
+            } => {
+                if t_rise_fs == 0 {
+                    // Left-continuous at `t_start_fs` so a step landing on the edge
+                    // sees `v_initial` in both stages and the departing step sees `v_final`.
+                    let is_after = if !substep_offset_fs.is_finite() {
+                        if substep_offset_fs.is_nan() {
+                            return f64::NAN;
+                        }
+                        substep_offset_fs > 0.0
+                    } else if t_base_fs > t_start_fs {
+                        (t_base_fs - t_start_fs) as f64 + substep_offset_fs > 0.0
+                    } else if t_base_fs < t_start_fs {
+                        substep_offset_fs > (t_start_fs - t_base_fs) as f64
+                    } else {
+                        substep_offset_fs > 0.0
+                    };
+                    if is_after { v_final } else { v_initial }
+                } else {
+                    let s = raised_cosine(t_base_fs, substep_offset_fs, t_start_fs, t_rise_fs);
+                    v_initial + (v_final - v_initial) * s
+                }
+            }
+        }
+    }
+}
+
+/// Basic linear, reactive, and single-junction semiconductor device variants
+/// for Sprint 1 (`core-mna`).
 #[derive(Clone, Copy, Debug)]
 pub enum DeviceInstance {
     ResistorCarbon {
@@ -80,10 +179,41 @@ pub enum DeviceInstance {
         pos: Option<usize>,
         neg: Option<usize>,
         aux_idx: usize,
-        v_nom: f64,
+        waveform: VoltageWaveform,
         r_esr_ohm: f64,
         r_contact_pos: f64,
         r_contact_neg: f64,
+    },
+    DiodeSilicon {
+        pos: Option<usize>,
+        pos_prime: Option<usize>,
+        neg: Option<usize>,
+        params: DiodeModelParams,
+        r_contact_pos: f64,
+        r_contact_neg: f64,
+        cap_slot: usize,
+        junc_slot: usize,
+    },
+    DiodeZener {
+        pos: Option<usize>,
+        pos_prime: Option<usize>,
+        neg: Option<usize>,
+        params: DiodeModelParams,
+        r_contact_pos: f64,
+        r_contact_neg: f64,
+        cap_slot: usize,
+        junc_slot: usize,
+    },
+    LedIndicator {
+        pos: Option<usize>,
+        pos_prime: Option<usize>,
+        neg: Option<usize>,
+        params: DiodeModelParams,
+        nominal_current_a: f64,
+        r_contact_pos: f64,
+        r_contact_neg: f64,
+        cap_slot: usize,
+        junc_slot: usize,
     },
 }
 
@@ -96,8 +226,14 @@ pub struct StampContext<'a> {
     pub startup_ramp_fs: u64,
     pub active_branch_gmin: f64,
     pub x_hat: &'a [f64],
-    /// Set to `true` when a future Stage 1.5 `pnjlim` limiter clamps a junction.
+    pub junc_v_ref: &'a mut [f64],
     pub any_pnjlim_clamped: &'a mut bool,
+    pub max_pnjlim_delta: &'a mut f64,
+    pub current_entity: Option<GenEntityId>,
+    pub worst_clamp_delta: &'a mut f64,
+    pub worst_clamp_entity: &'a mut Option<GenEntityId>,
+    pub saw_non_finite: &'a mut bool,
+    pub non_finite_entity: &'a mut Option<GenEntityId>,
     pub cap_hist: &'a [CapacitorBranchState],
     pub cap_stage1: &'a [CapacitorBranchState],
     pub cap_out: &'a mut [CapacitorBranchState],
@@ -298,7 +434,382 @@ pub fn potentiometer_ydelta_conductances(
     }
 }
 
+#[inline]
+fn record_non_finite(ctx: &mut StampContext<'_>) {
+    *ctx.saw_non_finite = true;
+    if ctx.non_finite_entity.is_none() {
+        *ctx.non_finite_entity = ctx.current_entity;
+    }
+}
+
+#[inline]
+fn max_preserving_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn stamp_diode_junction(
+    ws: &mut HybridLinearWorkspace,
+    row_scale: &mut [f64],
+    ctx: &mut StampContext<'_>,
+    pos: Option<usize>,
+    pos_prime: Option<usize>,
+    neg: Option<usize>,
+    params: &DiodeModelParams,
+    r_contact_pos: f64,
+    r_contact_neg: f64,
+    cap_slot: usize,
+    junc_slot: usize,
+) {
+    let v_pos_prime = node_voltage(ctx.x_hat, pos_prime);
+    let v_neg = node_voltage(ctx.x_hat, neg);
+
+    // Series ohmic resistance folded with lead contact resistances (zero extra contact nodes).
+    if pos_prime != pos {
+        let v_pos = node_voltage(ctx.x_hat, pos);
+        let r_s_valid = params.r_series_ohm.is_finite()
+            && params.r_series_ohm >= 0.0
+            && r_contact_pos.is_finite()
+            && r_contact_pos >= 0.0
+            && r_contact_neg.is_finite()
+            && r_contact_neg >= 0.0;
+        let g_rs = if r_s_valid {
+            1.0 / (params.r_series_ohm + r_contact_pos + r_contact_neg).max(MIN_RESISTOR_OHM)
+        } else {
+            record_non_finite(ctx);
+            f64::NAN
+        };
+        stamp_linear_conductance(ws, row_scale, pos, pos_prime, v_pos, v_pos_prime, g_rs);
+    }
+
+    let v_hat = v_pos_prime - v_neg;
+    let v_ref = ctx.junc_v_ref.get(junc_slot).copied().unwrap_or(0.0);
+
+    let vt = thermal_voltage_vt(T_NOM_K);
+    let n_vt = params.n_ideality * vt;
+    let is_t = scale_saturation_current(
+        params.is0_a,
+        T_NOM_K,
+        params.n_ideality,
+        params.eg_ev,
+        params.xti,
+    );
+    let v_crit = junction_vcrit(n_vt, is_t);
+    let lim = pnjlim_bidirectional(v_hat, v_ref, n_vt, v_crit, params.bv_v, 2.0 * vt);
+
+    if let Some(slot) = ctx.junc_v_ref.get_mut(junc_slot) {
+        *slot = lim.v_lim;
+    }
+    if lim.clamped {
+        *ctx.any_pnjlim_clamped = true;
+    }
+    *ctx.max_pnjlim_delta = max_preserving_nan(*ctx.max_pnjlim_delta, lim.abs_delta);
+    if !lim.v_lim.is_finite() || !lim.abs_delta.is_finite() {
+        record_non_finite(ctx);
+    } else if lim.abs_delta > *ctx.worst_clamp_delta {
+        *ctx.worst_clamp_delta = lim.abs_delta;
+        *ctx.worst_clamp_entity = ctx.current_entity;
+    }
+
+    // Evaluate both static current and total charge simultaneously at `v_lim`.
+    let (i_st, q_d) = eval_diode_intrinsic(params, T_NOM_K, Dual::variable(lim.v_lim));
+    let hist = ctx.cap_hist.get(cap_slot).copied().unwrap_or_default();
+    let stage1 = ctx.cap_stage1.get(cap_slot).copied().unwrap_or_default();
+    let (alpha, q_ref, i_bias) = capacitor_stage_params(ctx.stage, hist, stage1);
+    let i_cap = (q_d - Dual::constant(q_ref)) * alpha + Dual::constant(i_bias);
+
+    if let Some(slot) = ctx.cap_out.get_mut(cap_slot) {
+        *slot = CapacitorBranchState {
+            q: q_d.val,
+            dv: lim.v_lim,
+            i_c: i_cap.val,
+        };
+    }
+
+    // First-order Taylor tangent projection from `v_lim` back to `v_hat`.
+    let f = i_st + i_cap;
+    let j_f = f.d_v;
+    let f_eff = f.val + j_f * (v_hat - lim.v_lim);
+
+    if !j_f.is_finite()
+        || !f_eff.is_finite()
+        || !i_st.val.is_finite()
+        || !q_d.val.is_finite()
+        || !i_cap.val.is_finite()
+    {
+        record_non_finite(ctx);
+    }
+
+    ws.stamp_conductance(pos_prime, neg, j_f);
+    ws.stamp_current(pos_prime, neg, f_eff);
+
+    // Scale KCL tolerance by currents evaluated at `v_lim` (not inflated `f_eff`).
+    let abs_scale = i_st.val.abs() + i_cap.val.abs();
+    if let Some(p) = pos_prime {
+        if let Some(s) = row_scale.get_mut(p) {
+            *s += abs_scale;
+        }
+    }
+    if let Some(n) = neg {
+        if let Some(s) = row_scale.get_mut(n) {
+            *s += abs_scale;
+        }
+    }
+
+    // Stamp branch-only Gmin separately so `CapacitorBranchState.i_c` stays pure dQ/dt.
+    if ctx.active_branch_gmin > 0.0 {
+        stamp_linear_conductance(
+            ws,
+            row_scale,
+            pos_prime,
+            neg,
+            v_pos_prime,
+            v_neg,
+            ctx.active_branch_gmin,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn sync_diode_branch_state(
+    stage: IntegrationStage,
+    x_hat: &[f64],
+    pos_prime: Option<usize>,
+    neg: Option<usize>,
+    params: &DiodeModelParams,
+    cap_slot: usize,
+    cap_hist: &[CapacitorBranchState],
+    cap_stage1: &[CapacitorBranchState],
+    cap_out: &mut [CapacitorBranchState],
+) {
+    let v_junc = node_voltage(x_hat, pos_prime) - node_voltage(x_hat, neg);
+    let (_, q_d) = eval_diode_intrinsic(params, T_NOM_K, Dual::constant(v_junc));
+    let hist = cap_hist.get(cap_slot).copied().unwrap_or_default();
+    let stage1 = cap_stage1.get(cap_slot).copied().unwrap_or_default();
+    let (alpha, q_ref, i_bias) = capacitor_stage_params(stage, hist, stage1);
+    let i_c = alpha * (q_d.val - q_ref) + i_bias;
+    if let Some(slot) = cap_out.get_mut(cap_slot) {
+        *slot = CapacitorBranchState {
+            q: q_d.val,
+            dv: v_junc,
+            i_c,
+        };
+    }
+}
+
 impl DeviceInstance {
+    /// Returns `true` if this device is a voltage source with an instantaneous
+    /// `PiecewiseStep` edge at exact timestamp `t_fs`.
+    #[inline]
+    pub fn has_instant_step_at(&self, t_fs: u128) -> bool {
+        matches!(
+            *self,
+            Self::BatteryDcWithEsr {
+                waveform: VoltageWaveform::PiecewiseStep {
+                    t_start_fs,
+                    t_rise_fs: 0,
+                    ..
+                },
+                ..
+            } if t_start_fs == t_fs
+        )
+    }
+
+    /// Returns `true` if this device stamps into MNA row `row`.
+    #[inline]
+    pub fn touches_row(&self, row: usize) -> bool {
+        match *self {
+            Self::ResistorCarbon { pos, neg, .. } | Self::CapacitorCeramic { pos, neg, .. } => {
+                pos == Some(row) || neg == Some(row)
+            }
+            Self::Potentiometer3Pin {
+                pin_a,
+                pin_w,
+                pin_b,
+                ..
+            } => pin_a == Some(row) || pin_w == Some(row) || pin_b == Some(row),
+            Self::InductorAxial {
+                pos, neg, aux_idx, ..
+            }
+            | Self::BatteryDcWithEsr {
+                pos, neg, aux_idx, ..
+            } => pos == Some(row) || neg == Some(row) || aux_idx == row,
+            Self::DiodeSilicon {
+                pos,
+                pos_prime,
+                neg,
+                ..
+            }
+            | Self::DiodeZener {
+                pos,
+                pos_prime,
+                neg,
+                ..
+            }
+            | Self::LedIndicator {
+                pos,
+                pos_prime,
+                neg,
+                ..
+            } => pos == Some(row) || pos_prime == Some(row) || neg == Some(row),
+        }
+    }
+
+    /// Returns `true` if any physical parameter on this device is non-finite.
+    #[inline]
+    pub fn has_non_finite_param(&self) -> bool {
+        match *self {
+            Self::ResistorCarbon {
+                resistance_ohm,
+                r_contact_pos,
+                r_contact_neg,
+                ..
+            } => {
+                !resistance_ohm.is_finite()
+                    || !r_contact_pos.is_finite()
+                    || !r_contact_neg.is_finite()
+            }
+            Self::Potentiometer3Pin {
+                r_total_ohm,
+                alpha,
+                r_contact_a,
+                r_contact_w,
+                r_contact_b,
+                ..
+            } => {
+                !r_total_ohm.is_finite()
+                    || !alpha.is_finite()
+                    || !r_contact_a.is_finite()
+                    || !r_contact_w.is_finite()
+                    || !r_contact_b.is_finite()
+            }
+            Self::CapacitorCeramic {
+                capacitance_f,
+                r_contact_pos,
+                r_contact_neg,
+                ..
+            } => {
+                !capacitance_f.is_finite()
+                    || !r_contact_pos.is_finite()
+                    || !r_contact_neg.is_finite()
+            }
+            Self::InductorAxial {
+                inductance_h,
+                r_dcr_ohm,
+                r_contact_pos,
+                r_contact_neg,
+                ..
+            } => {
+                !inductance_h.is_finite()
+                    || !r_dcr_ohm.is_finite()
+                    || !r_contact_pos.is_finite()
+                    || !r_contact_neg.is_finite()
+            }
+            Self::BatteryDcWithEsr {
+                waveform,
+                r_esr_ohm,
+                r_contact_pos,
+                r_contact_neg,
+                ..
+            } => {
+                let wf_ok = match waveform {
+                    VoltageWaveform::ColdStartDc { v_nom } => v_nom.is_finite(),
+                    VoltageWaveform::Sinusoid {
+                        v_dc,
+                        v_amp,
+                        freq_hz,
+                        phase_rad,
+                        ..
+                    } => {
+                        v_dc.is_finite()
+                            && v_amp.is_finite()
+                            && freq_hz.is_finite()
+                            && phase_rad.is_finite()
+                    }
+                    VoltageWaveform::PiecewiseStep {
+                        v_initial, v_final, ..
+                    } => v_initial.is_finite() && v_final.is_finite(),
+                };
+                !wf_ok
+                    || !r_esr_ohm.is_finite()
+                    || !r_contact_pos.is_finite()
+                    || !r_contact_neg.is_finite()
+            }
+            Self::DiodeSilicon {
+                params,
+                r_contact_pos,
+                r_contact_neg,
+                ..
+            }
+            | Self::DiodeZener {
+                params,
+                r_contact_pos,
+                r_contact_neg,
+                ..
+            }
+            | Self::LedIndicator {
+                params,
+                r_contact_pos,
+                r_contact_neg,
+                ..
+            } => {
+                !params.is0_a.is_finite()
+                    || !params.n_ideality.is_finite()
+                    || !params.r_series_ohm.is_finite()
+                    || !params.r_bv_ohm.is_finite()
+                    || !params.cj0_f.is_finite()
+                    || !params.vj_v.is_finite()
+                    || !params.m_grading.is_finite()
+                    || !params.fc_coeff.is_finite()
+                    || !params.tt_s.is_finite()
+                    || !params.eg_ev.is_finite()
+                    || !params.xti.is_finite()
+                    || params.bv_v.is_some_and(|bv| !bv.is_finite())
+                    || !r_contact_pos.is_finite()
+                    || !r_contact_neg.is_finite()
+            }
+        }
+    }
+
+    /// Initializes the device's `pnjlim` reference voltage slot from `x`.
+    #[inline]
+    pub fn seed_junction_refs(&self, x: &[f64], junc_v_ref: &mut [f64]) {
+        let (pos_prime, neg, junc_slot) = match *self {
+            Self::DiodeSilicon {
+                pos_prime,
+                neg,
+                junc_slot,
+                ..
+            }
+            | Self::DiodeZener {
+                pos_prime,
+                neg,
+                junc_slot,
+                ..
+            }
+            | Self::LedIndicator {
+                pos_prime,
+                neg,
+                junc_slot,
+                ..
+            } => (pos_prime, neg, junc_slot),
+            Self::ResistorCarbon { .. }
+            | Self::Potentiometer3Pin { .. }
+            | Self::CapacitorCeramic { .. }
+            | Self::InductorAxial { .. }
+            | Self::BatteryDcWithEsr { .. } => return,
+        };
+        if let Some(slot) = junc_v_ref.get_mut(junc_slot) {
+            *slot = node_voltage(x, pos_prime) - node_voltage(x, neg);
+        }
+    }
+
     /// Stamps this device's Jacobian entries, negative residual `-F(x_hat)`,
     /// and row scaling contributions into `ws` and `row_scale`, and writes
     /// updated reactive branch state candidates into `ctx.cap_out` / `ctx.ind_out`.
@@ -323,6 +834,9 @@ impl DeviceInstance {
                     MIN_RESISTOR_OHM,
                 );
                 let g_total = 1.0 / r_eff + ctx.active_branch_gmin;
+                if !g_total.is_finite() {
+                    record_non_finite(ctx);
+                }
                 let v_pos = node_voltage(ctx.x_hat, pos);
                 let v_neg = node_voltage(ctx.x_hat, neg);
                 stamp_linear_conductance(ws, row_scale, pos, neg, v_pos, v_neg, g_total);
@@ -344,6 +858,9 @@ impl DeviceInstance {
                     r_contact_w,
                     r_contact_b,
                 );
+                if !g_aw.is_finite() || !g_bw.is_finite() || !g_ab.is_finite() {
+                    record_non_finite(ctx);
+                }
                 let v_a = node_voltage(ctx.x_hat, pin_a);
                 let v_w = node_voltage(ctx.x_hat, pin_w);
                 let v_b = node_voltage(ctx.x_hat, pin_b);
@@ -386,6 +903,9 @@ impl DeviceInstance {
                 let stage1 = ctx.cap_stage1.get(cap_slot).copied().unwrap_or_default();
                 let (g_eq, next_state) =
                     eval_capacitor_branch(ctx.stage, capacitance_f, r_s, v_ext, hist, stage1);
+                if !g_eq.is_finite() || !next_state.i_c.is_finite() || !next_state.q.is_finite() {
+                    record_non_finite(ctx);
+                }
                 if let Some(slot) = ctx.cap_out.get_mut(cap_slot) {
                     *slot = next_state;
                 }
@@ -434,6 +954,13 @@ impl DeviceInstance {
                 let stage1 = ctx.ind_stage1.get(ind_slot).copied().unwrap_or_default();
                 let (r_l_eq, next_state) =
                     eval_inductor_branch(ctx.stage, inductance_h, i_aux, hist, stage1);
+                if !r_tot.is_finite()
+                    || !r_l_eq.is_finite()
+                    || !next_state.phi.is_finite()
+                    || !next_state.v_l.is_finite()
+                {
+                    record_non_finite(ctx);
+                }
                 if let Some(slot) = ctx.ind_out.get_mut(ind_slot) {
                     *slot = next_state;
                 }
@@ -479,7 +1006,7 @@ impl DeviceInstance {
                 pos,
                 neg,
                 aux_idx,
-                v_nom,
+                waveform,
                 r_esr_ohm,
                 r_contact_pos,
                 r_contact_neg,
@@ -490,13 +1017,15 @@ impl DeviceInstance {
                 let r_tot = clamp_min_preserving_non_finite(r_esr_ohm, 0.0)
                     + clamp_min_preserving_non_finite(r_contact_pos, 0.0)
                     + clamp_min_preserving_non_finite(r_contact_neg, 0.0);
-                let v_src = v_nom
-                    * raised_cosine(
-                        ctx.t_base_fs,
-                        ctx.substep_offset_fs,
-                        ctx.cold_start_t0_fs,
-                        ctx.startup_ramp_fs,
-                    );
+                let v_src = waveform.eval(
+                    ctx.t_base_fs,
+                    ctx.substep_offset_fs,
+                    ctx.cold_start_t0_fs,
+                    ctx.startup_ramp_fs,
+                );
+                if !r_tot.is_finite() || !v_src.is_finite() {
+                    record_non_finite(ctx);
+                }
 
                 // KCL coupling for auxiliary current flowing from pos to neg inside source.
                 ws.stamp_current(pos, neg, i_aux);
@@ -523,6 +1052,51 @@ impl DeviceInstance {
                 if let Some(s) = row_scale.get_mut(aux_idx) {
                     *s += v_pos.abs() + v_neg.abs() + (r_tot * i_aux).abs() + v_src.abs();
                 }
+            }
+            Self::DiodeSilicon {
+                pos,
+                pos_prime,
+                neg,
+                ref params,
+                r_contact_pos,
+                r_contact_neg,
+                cap_slot,
+                junc_slot,
+            }
+            | Self::DiodeZener {
+                pos,
+                pos_prime,
+                neg,
+                ref params,
+                r_contact_pos,
+                r_contact_neg,
+                cap_slot,
+                junc_slot,
+            }
+            | Self::LedIndicator {
+                pos,
+                pos_prime,
+                neg,
+                ref params,
+                r_contact_pos,
+                r_contact_neg,
+                cap_slot,
+                junc_slot,
+                ..
+            } => {
+                stamp_diode_junction(
+                    ws,
+                    row_scale,
+                    ctx,
+                    pos,
+                    pos_prime,
+                    neg,
+                    params,
+                    r_contact_pos,
+                    r_contact_neg,
+                    cap_slot,
+                    junc_slot,
+                );
             }
         }
     }
@@ -576,6 +1150,31 @@ impl DeviceInstance {
                 if let Some(slot) = ind_out.get_mut(ind_slot) {
                     *slot = next_state;
                 }
+            }
+            Self::DiodeSilicon {
+                pos_prime,
+                neg,
+                ref params,
+                cap_slot,
+                ..
+            }
+            | Self::DiodeZener {
+                pos_prime,
+                neg,
+                ref params,
+                cap_slot,
+                ..
+            }
+            | Self::LedIndicator {
+                pos_prime,
+                neg,
+                ref params,
+                cap_slot,
+                ..
+            } => {
+                sync_diode_branch_state(
+                    stage, x_hat, pos_prime, neg, params, cap_slot, cap_hist, cap_stage1, cap_out,
+                );
             }
             Self::ResistorCarbon { .. }
             | Self::Potentiometer3Pin { .. }

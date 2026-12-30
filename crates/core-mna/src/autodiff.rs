@@ -34,7 +34,7 @@ const _: () = assert!(std::mem::align_of::<Dual2>() == 8);
 /// infinite (e.g. `exp(1000.0)` or `sqrt(0.0)`), instead of becoming
 /// `NaN` via `inf * 0.0`. Genuine `NaN` slopes still propagate.
 #[inline]
-fn chain_deriv(slope: f64, d: f64) -> f64 {
+pub(crate) fn chain_deriv(slope: f64, d: f64) -> f64 {
     if d == 0.0 && !slope.is_nan() {
         0.0
     } else {

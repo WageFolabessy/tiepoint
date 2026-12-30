@@ -11,7 +11,9 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use core_mna::protocol::NetId;
-use core_mna::{IslandBuilder, IslandConfig, MnaIsland};
+use core_mna::{
+    DiodeModelParams, IslandBuilder, IslandConfig, LedColor, MnaIsland, VoltageWaveform,
+};
 
 static COUNTING_ENABLED: AtomicBool = AtomicBool::new(false);
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -75,28 +77,68 @@ impl Drop for CountingGuard {
     }
 }
 
-fn build_static_rlc_pot_island() -> (MnaIsland, usize) {
+fn build_static_rlc_pot_diode_island() -> (MnaIsland, usize, usize) {
     let cfg = IslandConfig::default();
     let mut b = IslandBuilder::new(0, NetId(0), cfg);
     let n_src = NetId(1);
     let n_r = NetId(2);
     let n_l = NetId(3);
     let n_w = NetId(4);
-    b.add_battery_dc_with_esr(n_src, NetId(0), 5.0, 1.0, 0.08, 0.08);
+    let n_led = NetId(5);
+    b.add_voltage_source_with_esr(
+        n_src,
+        NetId(0),
+        VoltageWaveform::Sinusoid {
+            v_dc: 5.0,
+            v_amp: 3.0,
+            freq_hz: 1_000.0,
+            phase_rad: 0.0,
+            apply_startup_ramp: true,
+        },
+        1.0,
+        0.08,
+        0.08,
+    );
     b.add_resistor(n_src, n_r, 47.0, 0.08, 0.08);
     b.add_inductor(n_r, n_l, 1e-3, 0.5, 0.08, 0.08);
     b.add_capacitor(n_l, NetId(0), 1e-6, 0.08, 0.08);
     let pot_idx = b.add_potentiometer(n_l, n_w, NetId(0), 1_000.0, 0.5, 0.08, 0.08, 0.08);
     b.add_resistor(n_w, NetId(0), 2_200.0, 0.08, 0.08);
-    (b.build(), pot_idx)
+    b.add_diode_silicon(n_l, NetId(0), DiodeModelParams::preset_1n4148(), 0.08, 0.08);
+    b.add_diode_zener(NetId(0), n_l, DiodeModelParams::zener(5.1), 0.08, 0.08);
+    b.add_resistor(n_l, n_led, 330.0, 0.08, 0.08);
+    let led_handle = b.add_led_indicator(
+        n_led,
+        NetId(0),
+        DiodeModelParams::led_from_color(LedColor::Red),
+        0.01,
+        0.08,
+        0.08,
+    );
+    let island = b.build();
+    assert!(island.linear_workspace.dim() <= 24);
+    (island, pot_idx, led_handle.dev_idx)
 }
 
-fn build_faer_ladder_island_dim_100() -> (MnaIsland, usize) {
-    // 98 nodes + 1 battery aux row + 1 inductor aux row = dimension 100 (>= 96).
+fn build_faer_ladder_island_dim_ge_96() -> (MnaIsland, usize, usize) {
+    // 98 external nodes + 3 internal pos_prime nodes + 2 aux rows = dimension 103 (>= 96).
     let cfg = IslandConfig::default();
     let mut b = IslandBuilder::new(1, NetId(0), cfg);
     let n_src = NetId(1);
-    b.add_battery_dc_with_esr(n_src, NetId(0), 5.0, 1.0, 0.08, 0.08);
+    b.add_voltage_source_with_esr(
+        n_src,
+        NetId(0),
+        VoltageWaveform::Sinusoid {
+            v_dc: 5.0,
+            v_amp: 3.0,
+            freq_hz: 1_000.0,
+            phase_rad: 0.0,
+            apply_startup_ramp: true,
+        },
+        1.0,
+        0.08,
+        0.08,
+    );
     b.add_inductor(n_src, NetId(2), 1e-3, 0.5, 0.08, 0.08);
     for idx in 2u32..98 {
         b.add_resistor(NetId(idx), NetId(idx + 1), 100.0, 0.0, 0.0);
@@ -114,15 +156,37 @@ fn build_faer_ladder_island_dim_100() -> (MnaIsland, usize) {
         0.08,
         0.08,
     );
+    b.add_diode_silicon(
+        NetId(20),
+        NetId(0),
+        DiodeModelParams::preset_1n4148(),
+        0.08,
+        0.08,
+    );
+    b.add_diode_zener(
+        NetId(0),
+        NetId(50),
+        DiodeModelParams::zener(5.1),
+        0.08,
+        0.08,
+    );
+    let led_handle = b.add_led_indicator(
+        NetId(80),
+        NetId(0),
+        DiodeModelParams::led_from_color(LedColor::Red),
+        0.01,
+        0.08,
+        0.08,
+    );
     let island = b.build();
-    assert_eq!(island.linear_workspace.dim(), 100);
-    (island, pot_idx)
+    assert!(island.linear_workspace.dim() >= 96);
+    (island, pot_idx, led_handle.dev_idx)
 }
 
 #[test]
 fn zero_heap_allocations_in_transient_hot_loop() {
-    let (mut static_island, pot_idx) = build_static_rlc_pot_island();
-    let (mut faer_island, faer_pot_idx) = build_faer_ladder_island_dim_100();
+    let (mut static_island, pot_idx, led_idx) = build_static_rlc_pot_diode_island();
+    let (mut faer_island, faer_pot_idx, faer_led_idx) = build_faer_ladder_island_dim_ge_96();
 
     let mut checksum = 0.0_f64;
     let mut all_ok = true;
@@ -139,6 +203,9 @@ fn zero_heap_allocations_in_transient_hot_loop() {
             Ok(outcome) => {
                 let t_mid = outcome.t_start_fs + u128::from(outcome.dt_fs / 2);
                 checksum += black_box(static_island.eval_dense_output(2, t_mid));
+                checksum += black_box(f64::from(
+                    static_island.led_emission_intensity(led_idx).unwrap_or(0.0),
+                ));
             }
             Err(_) => {
                 all_ok = false;
@@ -155,6 +222,11 @@ fn zero_heap_allocations_in_transient_hot_loop() {
             Ok(outcome) => {
                 let t_mid = outcome.t_start_fs + u128::from(outcome.dt_fs / 2);
                 checksum += black_box(faer_island.eval_dense_output(1, t_mid));
+                checksum += black_box(f64::from(
+                    faer_island
+                        .led_emission_intensity(faer_led_idx)
+                        .unwrap_or(0.0),
+                ));
             }
             Err(_) => {
                 all_ok = false;
