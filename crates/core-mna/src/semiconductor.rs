@@ -1,7 +1,7 @@
 //! Pure-Rust, zero-allocation semiconductor physics primitives shared by
 //! single-junction Stage 1.5 devices (`Dual`) and Sprint 2 BJTs (`Dual2`).
 
-use crate::autodiff::{Dual, chain_deriv};
+use crate::autodiff::{Dual, Dual2, chain_deriv};
 
 /// Boltzmann constant (exact SI 2019 value, J/K).
 pub const K_BOLTZMANN: f64 = 1.380_649e-23;
@@ -455,6 +455,414 @@ pub fn led_emission_intensity(i_led_a: f64, i_nom_a: f64) -> f32 {
     ((i_led_a.max(0.0) / i_nom_a).powf(0.75).clamp(0.0, 1.5)) as f32
 }
 
+/// Polarity selector for the Extended Second-Order Transport Ebers-Moll BJT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BjtPolarity {
+    Npn,
+    Pnp,
+}
+
+impl BjtPolarity {
+    /// Returns `+1.0` for NPN and `-1.0` for PNP (`SPEC.md` §3.A).
+    #[inline]
+    pub const fn sign(self) -> f64 {
+        match self {
+            Self::Npn => 1.0,
+            Self::Pnp => -1.0,
+        }
+    }
+}
+
+/// Parameters for the Extended Second-Order Transport Ebers-Moll BJT (`SPEC.md` §3.A).
+///
+/// `vaf_v`, `var_v`, `ikf_a`, `ikr_a`, and `bv_ebo_v` accept `+inf` to cleanly
+/// disable Early effect, high-injection roll-off, or BE reverse breakdown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BjtModelParams {
+    pub is0_a: f64,
+    pub bf: f64,
+    pub br: f64,
+    pub nf: f64,
+    pub nr: f64,
+    pub vaf_v: f64,
+    pub var_v: f64,
+    pub ikf_a: f64,
+    pub ikr_a: f64,
+    pub rb_ohm: f64,
+    pub rc_ohm: f64,
+    pub re_ohm: f64,
+    pub bv_ebo_v: f64,
+    pub r_bv_ohm: f64,
+    pub cje_f: f64,
+    pub vje_v: f64,
+    pub mje: f64,
+    pub cjc_f: f64,
+    pub vjc_v: f64,
+    pub mjc: f64,
+    pub fc_coeff: f64,
+    pub tf_s: f64,
+    pub tr_s: f64,
+    pub eg_ev: f64,
+    pub xti: f64,
+}
+
+#[inline]
+fn is_invalid_pos_or_pos_inf(x: f64) -> bool {
+    x.is_nan() || (x.is_infinite() && x.is_sign_negative())
+}
+
+#[inline]
+fn is_valid_pos_or_pos_inf(x: f64) -> bool {
+    !x.is_nan() && x > 0.0
+}
+
+impl BjtModelParams {
+    /// Built-in 2N2222A NPN switching transistor preset (`model_preset = 0`).
+    pub const fn preset_2n2222a() -> Self {
+        Self {
+            is0_a: 1.434e-14,
+            bf: 255.9,
+            br: 6.092,
+            nf: 1.0,
+            nr: 1.0,
+            vaf_v: 74.03,
+            var_v: 28.0,
+            ikf_a: 0.2847,
+            ikr_a: 0.10,
+            rb_ohm: 10.0,
+            rc_ohm: 1.0,
+            re_ohm: 0.25,
+            bv_ebo_v: 6.0,
+            r_bv_ohm: 10.0,
+            cje_f: 22.01e-12,
+            vje_v: 0.75,
+            mje: 0.377,
+            cjc_f: 7.306e-12,
+            vjc_v: 0.75,
+            mjc: 0.3416,
+            fc_coeff: 0.5,
+            tf_s: 411.1e-12,
+            tr_s: 46.91e-9,
+            eg_ev: SI_BANDGAP_EV,
+            xti: DEFAULT_XTI,
+        }
+    }
+
+    /// Built-in BC547 NPN general-purpose transistor preset (`model_preset = 1`).
+    pub const fn preset_bc547() -> Self {
+        Self {
+            is0_a: 2.39e-14,
+            bf: 294.3,
+            br: 7.88,
+            nf: 1.0,
+            nr: 1.0,
+            vaf_v: 63.2,
+            var_v: 25.0,
+            ikf_a: 0.135,
+            ikr_a: 0.05,
+            rb_ohm: 10.0,
+            rc_ohm: 1.0,
+            re_ohm: 0.5,
+            bv_ebo_v: 6.0,
+            r_bv_ohm: 10.0,
+            cje_f: 11.5e-12,
+            vje_v: 0.75,
+            mje: 0.33,
+            cjc_f: 4.5e-12,
+            vjc_v: 0.75,
+            mjc: 0.33,
+            fc_coeff: 0.5,
+            tf_s: 410.0e-12,
+            tr_s: 50.0e-9,
+            eg_ev: SI_BANDGAP_EV,
+            xti: DEFAULT_XTI,
+        }
+    }
+
+    /// Built-in 2N2907A PNP switching transistor preset (`model_preset = 0`).
+    pub const fn preset_2n2907a() -> Self {
+        Self {
+            is0_a: 6.506e-15,
+            bf: 231.7,
+            br: 3.563,
+            nf: 1.0,
+            nr: 1.0,
+            vaf_v: 115.7,
+            var_v: 25.0,
+            ikf_a: 1.079,
+            ikr_a: 0.20,
+            rb_ohm: 10.0,
+            rc_ohm: 0.715,
+            re_ohm: 0.25,
+            bv_ebo_v: 5.5,
+            r_bv_ohm: 10.0,
+            cje_f: 19.82e-12,
+            vje_v: 0.75,
+            mje: 0.3357,
+            cjc_f: 14.76e-12,
+            vjc_v: 0.75,
+            mjc: 0.5383,
+            fc_coeff: 0.5,
+            tf_s: 603.7e-12,
+            tr_s: 111.3e-9,
+            eg_ev: SI_BANDGAP_EV,
+            xti: DEFAULT_XTI,
+        }
+    }
+
+    /// Built-in BC557 PNP general-purpose transistor preset (`model_preset = 1`).
+    pub const fn preset_bc557() -> Self {
+        Self {
+            is0_a: 1.8e-14,
+            bf: 260.0,
+            br: 6.0,
+            nf: 1.0,
+            nr: 1.0,
+            vaf_v: 37.0,
+            var_v: 20.0,
+            ikf_a: 0.12,
+            ikr_a: 0.05,
+            rb_ohm: 10.0,
+            rc_ohm: 1.0,
+            re_ohm: 0.5,
+            bv_ebo_v: 5.5,
+            r_bv_ohm: 10.0,
+            cje_f: 12.0e-12,
+            vje_v: 0.75,
+            mje: 0.33,
+            cjc_f: 6.0e-12,
+            vjc_v: 0.75,
+            mjc: 0.33,
+            fc_coeff: 0.5,
+            tf_s: 500.0e-12,
+            tr_s: 60.0e-9,
+            eg_ev: SI_BANDGAP_EV,
+            xti: DEFAULT_XTI,
+        }
+    }
+
+    /// Selects the NPN preset matching `BJT_NPN_MODEL_PRESET`.
+    pub const fn npn_from_preset(preset: u8) -> Self {
+        match preset {
+            1 => Self::preset_bc547(),
+            _ => Self::preset_2n2222a(),
+        }
+    }
+
+    /// Selects the PNP preset matching `BJT_PNP_MODEL_PRESET`.
+    pub const fn pnp_from_preset(preset: u8) -> Self {
+        match preset {
+            1 => Self::preset_bc557(),
+            _ => Self::preset_2n2907a(),
+        }
+    }
+
+    /// Returns `true` if any parameter contains an invalid non-finite value.
+    ///
+    /// `+inf` is accepted on `vaf_v`, `var_v`, `ikf_a`, `ikr_a`, and `bv_ebo_v`
+    /// to disable Early effect, high-injection roll-off, or BE breakdown.
+    #[inline]
+    pub fn has_invalid_non_finite(&self) -> bool {
+        !self.is0_a.is_finite()
+            || !self.bf.is_finite()
+            || !self.br.is_finite()
+            || !self.nf.is_finite()
+            || !self.nr.is_finite()
+            || is_invalid_pos_or_pos_inf(self.vaf_v)
+            || is_invalid_pos_or_pos_inf(self.var_v)
+            || is_invalid_pos_or_pos_inf(self.ikf_a)
+            || is_invalid_pos_or_pos_inf(self.ikr_a)
+            || !self.rb_ohm.is_finite()
+            || !self.rc_ohm.is_finite()
+            || !self.re_ohm.is_finite()
+            || is_invalid_pos_or_pos_inf(self.bv_ebo_v)
+            || !self.r_bv_ohm.is_finite()
+            || !self.cje_f.is_finite()
+            || !self.vje_v.is_finite()
+            || !self.mje.is_finite()
+            || !self.cjc_f.is_finite()
+            || !self.vjc_v.is_finite()
+            || !self.mjc.is_finite()
+            || !self.fc_coeff.is_finite()
+            || !self.tf_s.is_finite()
+            || !self.tr_s.is_finite()
+            || !self.eg_ev.is_finite()
+            || !self.xti.is_finite()
+    }
+}
+
+/// Simultaneous `Dual2` output of [`eval_bjt_intrinsic`].
+#[derive(Clone, Copy, Debug)]
+pub struct BjtIntrinsicEval {
+    pub i_ct: Dual2,
+    pub i_be: Dual2,
+    pub i_bc: Dual2,
+    pub i_bv_ebo: Dual2,
+    pub q_be: Dual2,
+    pub q_bc: Dual2,
+}
+
+impl BjtIntrinsicEval {
+    const fn nan() -> Self {
+        let n = Dual2 {
+            val: f64::NAN,
+            d_v1: f64::NAN,
+            d_v2: f64::NAN,
+        };
+        Self {
+            i_ct: n,
+            i_be: n,
+            i_bc: n,
+            i_bv_ebo: n,
+            q_be: n,
+            q_bc: n,
+        }
+    }
+}
+
+/// Evaluates intrinsic Extended Second-Order Transport Ebers-Moll BJT currents
+/// and charges simultaneously over `Dual2` in polarity-normalized junction space
+/// `(V_1, V_2) = (p * (V_B' - V_E'), p * (V_B' - V_C'))` (`SPEC.md` §3.A.3–3.A.5).
+#[inline]
+pub fn eval_bjt_intrinsic(
+    params: &BjtModelParams,
+    temp_k: f64,
+    v1: f64,
+    v2: f64,
+) -> BjtIntrinsicEval {
+    const EPS_Q: f64 = 0.1;
+    const DELTA_Q: f64 = 0.02;
+    const EPS_R: f64 = 1e-4;
+    const DELTA_R: f64 = 1e-3;
+
+    if !v1.is_finite() || !v2.is_finite() {
+        return BjtIntrinsicEval::nan();
+    }
+
+    let vt = thermal_voltage_vt(temp_k);
+    let is_t = scale_saturation_current(params.is0_a, temp_k, params.nf, params.eg_ev, params.xti);
+    let rbv_ok = if params.bv_ebo_v.is_finite() {
+        params.r_bv_ohm.is_finite() && params.r_bv_ohm > 0.0
+    } else {
+        params.r_bv_ohm.is_finite() && params.r_bv_ohm >= 0.0
+    };
+    let valid = vt.is_finite()
+        && vt > 0.0
+        && is_t.is_finite()
+        && is_t >= 0.0
+        && params.bf.is_finite()
+        && params.bf > 0.0
+        && params.br.is_finite()
+        && params.br > 0.0
+        && params.nf.is_finite()
+        && params.nf > 0.0
+        && params.nr.is_finite()
+        && params.nr > 0.0
+        && params.rb_ohm.is_finite()
+        && params.rb_ohm >= 0.0
+        && params.rc_ohm.is_finite()
+        && params.rc_ohm >= 0.0
+        && params.re_ohm.is_finite()
+        && params.re_ohm >= 0.0
+        && params.tf_s.is_finite()
+        && params.tf_s >= 0.0
+        && params.tr_s.is_finite()
+        && params.tr_s >= 0.0
+        && is_valid_pos_or_pos_inf(params.vaf_v)
+        && is_valid_pos_or_pos_inf(params.var_v)
+        && is_valid_pos_or_pos_inf(params.ikf_a)
+        && is_valid_pos_or_pos_inf(params.ikr_a)
+        && is_valid_pos_or_pos_inf(params.bv_ebo_v)
+        && rbv_ok;
+    if !valid {
+        return BjtIntrinsicEval::nan();
+    }
+
+    let n_f_vt = params.nf * vt;
+    let n_r_vt = params.nr * vt;
+    if !n_f_vt.is_finite() || n_f_vt <= 0.0 || !n_r_vt.is_finite() || n_r_vt <= 0.0 {
+        return BjtIntrinsicEval::nan();
+    }
+
+    let v1_d = Dual2::var1(v1);
+    let v2_d = Dual2::var2(v2);
+
+    let (i_f, i_r) = if is_t == 0.0 {
+        (Dual2::constant(0.0), Dual2::constant(0.0))
+    } else {
+        (
+            (v1_d / n_f_vt).exp_m1() * is_t,
+            (v2_d / n_r_vt).exp_m1() * is_t,
+        )
+    };
+
+    // Guard inverse terms so `+inf` disables Early / high-injection cleanly without `0.0 * inf`.
+    let inv_vaf = 1.0 / params.vaf_v;
+    let inv_var = 1.0 / params.var_v;
+    let inv_ikf = 1.0 / params.ikf_a;
+    let inv_ikr = 1.0 / params.ikr_a;
+
+    let mut d_early = Dual2::constant(1.0);
+    if inv_vaf != 0.0 {
+        d_early -= v2_d * inv_vaf;
+    }
+    if inv_var != 0.0 {
+        d_early -= v1_d * inv_var;
+    }
+    let q1 = (EPS_Q + DELTA_Q * ((d_early - EPS_Q) / DELTA_Q).softplus()).recip();
+
+    let mut q2 = Dual2::constant(0.0);
+    if inv_ikf != 0.0 {
+        q2 += i_f * inv_ikf;
+    }
+    if inv_ikr != 0.0 {
+        q2 += i_r * inv_ikr;
+    }
+    let u_rad = EPS_R + DELTA_R * (((1.0 + 4.0 * q2) - EPS_R) / DELTA_R).softplus();
+    let q_b = (q1 * 0.5) * (1.0 + u_rad.sqrt());
+
+    let i_ct = (i_f - i_r) / q_b;
+    let i_be = i_f / params.bf;
+    let i_bc = i_r / params.br;
+
+    // Zero-bias-offset BE reverse breakdown excluded from diffusion charge.
+    let i_bv_ebo = if params.bv_ebo_v.is_finite() {
+        let v_knee = 2.0 * vt;
+        let sp0 = Dual::constant(-params.bv_ebo_v / v_knee).softplus().val;
+        let sp = ((-(v1_d + params.bv_ebo_v)) / v_knee).softplus();
+        (sp - sp0) * (-v_knee / params.r_bv_ohm)
+    } else {
+        Dual2::constant(0.0)
+    };
+
+    let q_dep_be = Dual2::from_var1(poon_gummel_depletion_charge(
+        Dual::variable(v1),
+        params.cje_f,
+        params.vje_v,
+        params.mje,
+        params.fc_coeff,
+    ));
+    let q_dep_bc = Dual2::from_var2(poon_gummel_depletion_charge(
+        Dual::variable(v2),
+        params.cjc_f,
+        params.vjc_v,
+        params.mjc,
+        params.fc_coeff,
+    ));
+
+    let q_be = (i_f / q_b) * params.tf_s + q_dep_be;
+    let q_bc = i_r * params.tr_s + q_dep_bc;
+
+    BjtIntrinsicEval {
+        i_ct,
+        i_be,
+        i_bc,
+        i_bv_ebo,
+        q_be,
+        q_bc,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,5 +1029,186 @@ mod tests {
         assert!(!r_pass.clamped);
         assert_eq!(r_pass.v_lim, 0.71);
         assert_eq!(r_pass.abs_delta, 0.0);
+    }
+
+    #[test]
+    fn bjt_dual2_jacobian_matches_central_differences() {
+        let p = BjtModelParams::preset_2n2222a();
+        let h = 1e-6;
+        let points = [
+            (-0.5, -5.0), // cutoff
+            (0.68, -4.0), // forward-active (strong cross-transcapacitance via Early effect)
+            (0.75, 0.65), // saturation
+            (-0.5, 0.65), // reverse-active
+            (-7.0, -7.0), // BE reverse breakdown
+        ];
+        let mut saw_nonzero_cross_cap = false;
+
+        for &(v1, v2) in &points {
+            let e = eval_bjt_intrinsic(&p, T_NOM_K, v1, v2);
+            let e_1p = eval_bjt_intrinsic(&p, T_NOM_K, v1 + h, v2);
+            let e_1m = eval_bjt_intrinsic(&p, T_NOM_K, v1 - h, v2);
+            let e_2p = eval_bjt_intrinsic(&p, T_NOM_K, v1, v2 + h);
+            let e_2m = eval_bjt_intrinsic(&p, T_NOM_K, v1, v2 - h);
+
+            let checks = [
+                (
+                    "i_ct",
+                    e.i_ct,
+                    e_1p.i_ct.val,
+                    e_1m.i_ct.val,
+                    e_2p.i_ct.val,
+                    e_2m.i_ct.val,
+                    1e-12,
+                ),
+                (
+                    "i_be",
+                    e.i_be,
+                    e_1p.i_be.val,
+                    e_1m.i_be.val,
+                    e_2p.i_be.val,
+                    e_2m.i_be.val,
+                    1e-12,
+                ),
+                (
+                    "i_bc",
+                    e.i_bc,
+                    e_1p.i_bc.val,
+                    e_1m.i_bc.val,
+                    e_2p.i_bc.val,
+                    e_2m.i_bc.val,
+                    1e-12,
+                ),
+                (
+                    "i_bv_ebo",
+                    e.i_bv_ebo,
+                    e_1p.i_bv_ebo.val,
+                    e_1m.i_bv_ebo.val,
+                    e_2p.i_bv_ebo.val,
+                    e_2m.i_bv_ebo.val,
+                    1e-12,
+                ),
+                (
+                    "q_be",
+                    e.q_be,
+                    e_1p.q_be.val,
+                    e_1m.q_be.val,
+                    e_2p.q_be.val,
+                    e_2m.q_be.val,
+                    1e-15,
+                ),
+                (
+                    "q_bc",
+                    e.q_bc,
+                    e_1p.q_bc.val,
+                    e_1m.q_bc.val,
+                    e_2p.q_bc.val,
+                    e_2m.q_bc.val,
+                    1e-15,
+                ),
+            ];
+            for (name, d, p1, m1, p2, m2, floor) in checks {
+                let fd1 = (p1 - m1) / (2.0 * h);
+                let fd2 = (p2 - m2) / (2.0 * h);
+                let tol1 = 1e-6 * d.d_v1.abs().max(fd1.abs()).max(floor);
+                let tol2 = 1e-6 * d.d_v2.abs().max(fd2.abs()).max(floor);
+                assert!(
+                    (d.d_v1 - fd1).abs() <= tol1,
+                    "({v1}, {v2}) {name}.d_v1 mismatch: ad={} fd={fd1}",
+                    d.d_v1
+                );
+                assert!(
+                    (d.d_v2 - fd2).abs() <= tol2,
+                    "({v1}, {v2}) {name}.d_v2 mismatch: ad={} fd={fd2}",
+                    d.d_v2
+                );
+            }
+            if v1 == 0.68 && v2 == -4.0 {
+                assert!(
+                    e.q_be.d_v2.abs() > 1e-15,
+                    "expected non-zero dQ_BE/dV_2 cross-cap"
+                );
+                saw_nonzero_cross_cap = true;
+            }
+        }
+        assert!(saw_nonzero_cross_cap);
+    }
+
+    #[test]
+    fn bjt_zero_bias_exact_and_inf_early_ikf_bv_disabling() {
+        let presets = [
+            BjtModelParams::preset_2n2222a(),
+            BjtModelParams::preset_bc547(),
+            BjtModelParams::preset_2n2907a(),
+            BjtModelParams::preset_bc557(),
+        ];
+        for p in presets {
+            let e = eval_bjt_intrinsic(&p, T_NOM_K, 0.0, 0.0);
+            assert_eq!(e.i_ct.val, 0.0);
+            assert_eq!(e.i_be.val, 0.0);
+            assert_eq!(e.i_bc.val, 0.0);
+            assert_eq!(e.i_bv_ebo.val, 0.0);
+            assert_eq!(e.q_be.val, 0.0);
+            assert_eq!(e.q_bc.val, 0.0);
+        }
+
+        // `+inf` disables Early, high-injection roll-off, and BE reverse breakdown cleanly.
+        let mut ideal = BjtModelParams::preset_2n2222a();
+        ideal.vaf_v = f64::INFINITY;
+        ideal.var_v = f64::INFINITY;
+        ideal.ikf_a = f64::INFINITY;
+        ideal.ikr_a = f64::INFINITY;
+        ideal.bv_ebo_v = f64::INFINITY;
+        assert!(!ideal.has_invalid_non_finite());
+
+        let e_act = eval_bjt_intrinsic(&ideal, T_NOM_K, 0.70, -10.0);
+        assert!(e_act.i_ct.val.is_finite());
+        assert_eq!(e_act.q_be.d_v2, 0.0);
+        let expected_ict =
+            ideal.is0_a * (0.70 / VT_NOM).exp_m1() - ideal.is0_a * (-10.0 / VT_NOM).exp_m1();
+        assert!((e_act.i_ct.val - expected_ict).abs() <= 1e-12 * expected_ict.abs());
+
+        let e_rev = eval_bjt_intrinsic(&ideal, T_NOM_K, -10.0, 0.0);
+        assert_eq!(e_rev.i_bv_ebo.val, 0.0);
+        assert_eq!(e_rev.i_bv_ebo.d_v1, 0.0);
+
+        // Invalid parameters propagate NaN cleanly.
+        let mut bad_nan = BjtModelParams::preset_2n2222a();
+        bad_nan.vaf_v = f64::NAN;
+        assert!(bad_nan.has_invalid_non_finite());
+        assert!(
+            eval_bjt_intrinsic(&bad_nan, T_NOM_K, 0.5, -1.0)
+                .i_ct
+                .val
+                .is_nan()
+        );
+
+        let mut bad_neg_inf = BjtModelParams::preset_2n2222a();
+        bad_neg_inf.bv_ebo_v = f64::NEG_INFINITY;
+        assert!(bad_neg_inf.has_invalid_non_finite());
+        assert!(
+            eval_bjt_intrinsic(&bad_neg_inf, T_NOM_K, 0.5, -1.0)
+                .i_ct
+                .val
+                .is_nan()
+        );
+
+        let mut bad_r = BjtModelParams::preset_2n2222a();
+        bad_r.rb_ohm = -1.0;
+        assert!(
+            eval_bjt_intrinsic(&bad_r, T_NOM_K, 0.5, -1.0)
+                .i_ct
+                .val
+                .is_nan()
+        );
+
+        let mut bad_rbv = BjtModelParams::preset_2n2222a();
+        bad_rbv.r_bv_ohm = 0.0;
+        assert!(
+            eval_bjt_intrinsic(&bad_rbv, T_NOM_K, 0.5, -1.0)
+                .i_ct
+                .val
+                .is_nan()
+        );
     }
 }

@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use core_mna::protocol::NetId;
 use core_mna::{
-    DiodeModelParams, IslandBuilder, IslandConfig, LedColor, MnaIsland, VoltageWaveform,
+    BjtModelParams, DiodeModelParams, IslandBuilder, IslandConfig, LedColor, MnaIsland,
+    VoltageWaveform,
 };
 
 static COUNTING_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -77,7 +78,7 @@ impl Drop for CountingGuard {
     }
 }
 
-fn build_static_rlc_pot_diode_island() -> (MnaIsland, usize, usize) {
+fn build_static_rlc_pot_diode_island() -> (MnaIsland, usize, usize, usize, usize) {
     let cfg = IslandConfig::default();
     let mut b = IslandBuilder::new(0, NetId(0), cfg);
     let n_src = NetId(1);
@@ -85,6 +86,10 @@ fn build_static_rlc_pot_diode_island() -> (MnaIsland, usize, usize) {
     let n_l = NetId(3);
     let n_w = NetId(4);
     let n_led = NetId(5);
+    let n_b_npn = NetId(6);
+    let n_c_npn = NetId(7);
+    let n_b_pnp = NetId(8);
+    let n_c_pnp = NetId(9);
     b.add_voltage_source_with_esr(
         n_src,
         NetId(0),
@@ -115,13 +120,41 @@ fn build_static_rlc_pot_diode_island() -> (MnaIsland, usize, usize) {
         0.08,
         0.08,
     );
+    b.add_resistor(n_w, n_b_npn, 47_000.0, 0.08, 0.08);
+    b.add_resistor(n_src, n_c_npn, 1_000.0, 0.08, 0.08);
+    let npn_handle = b.add_bjt_npn(
+        n_b_npn,
+        n_c_npn,
+        NetId(0),
+        BjtModelParams::preset_2n2222a(),
+        0.08,
+        0.08,
+        0.08,
+    );
+    b.add_resistor(n_w, n_b_pnp, 47_000.0, 0.08, 0.08);
+    b.add_resistor(n_c_pnp, NetId(0), 1_000.0, 0.08, 0.08);
+    let pnp_handle = b.add_bjt_pnp(
+        n_b_pnp,
+        n_c_pnp,
+        n_src,
+        BjtModelParams::preset_2n2907a(),
+        0.08,
+        0.08,
+        0.08,
+    );
     let island = b.build();
     assert!(island.linear_workspace.dim() <= 24);
-    (island, pot_idx, led_handle.dev_idx)
+    (
+        island,
+        pot_idx,
+        led_handle.dev_idx,
+        npn_handle.dev_idx,
+        pnp_handle.dev_idx,
+    )
 }
 
-fn build_faer_ladder_island_dim_ge_96() -> (MnaIsland, usize, usize) {
-    // 98 external nodes + 3 internal pos_prime nodes + 2 aux rows = dimension 103 (>= 96).
+fn build_faer_ladder_island_dim_ge_96() -> (MnaIsland, usize, usize, usize, usize) {
+    // 98+ external nodes + internal device nodes + 2 aux rows (dim >= 96).
     let cfg = IslandConfig::default();
     let mut b = IslandBuilder::new(1, NetId(0), cfg);
     let n_src = NetId(1);
@@ -178,15 +211,38 @@ fn build_faer_ladder_island_dim_ge_96() -> (MnaIsland, usize, usize) {
         0.08,
         0.08,
     );
+    let npn_handle = b.add_bjt_npn(
+        NetId(30),
+        NetId(35),
+        NetId(0),
+        BjtModelParams::preset_2n2222a(),
+        0.08,
+        0.08,
+        0.08,
+    );
+    // Collapsed zero-R PNP BJT path on faer backend.
+    let mut pnp_collapsed = BjtModelParams::preset_2n2907a();
+    pnp_collapsed.rb_ohm = 0.0;
+    pnp_collapsed.rc_ohm = 0.0;
+    pnp_collapsed.re_ohm = 0.0;
+    let pnp_handle = b.add_bjt_pnp(NetId(60), NetId(65), n_src, pnp_collapsed, 0.0, 0.0, 0.0);
     let island = b.build();
     assert!(island.linear_workspace.dim() >= 96);
-    (island, pot_idx, led_handle.dev_idx)
+    (
+        island,
+        pot_idx,
+        led_handle.dev_idx,
+        npn_handle.dev_idx,
+        pnp_handle.dev_idx,
+    )
 }
 
 #[test]
 fn zero_heap_allocations_in_transient_hot_loop() {
-    let (mut static_island, pot_idx, led_idx) = build_static_rlc_pot_diode_island();
-    let (mut faer_island, faer_pot_idx, faer_led_idx) = build_faer_ladder_island_dim_ge_96();
+    let (mut static_island, pot_idx, led_idx, npn_idx, pnp_idx) =
+        build_static_rlc_pot_diode_island();
+    let (mut faer_island, faer_pot_idx, faer_led_idx, faer_npn_idx, faer_pnp_idx) =
+        build_faer_ladder_island_dim_ge_96();
 
     let mut checksum = 0.0_f64;
     let mut all_ok = true;
@@ -206,6 +262,12 @@ fn zero_heap_allocations_in_transient_hot_loop() {
                 checksum += black_box(f64::from(
                     static_island.led_emission_intensity(led_idx).unwrap_or(0.0),
                 ));
+                if let Some(st) = static_island.bjt_runtime_state(npn_idx) {
+                    checksum += black_box(st.junc_be.q + st.junc_bc.q);
+                }
+                if let Some(st) = static_island.bjt_runtime_state(pnp_idx) {
+                    checksum += black_box(st.junc_be.q + st.junc_bc.q);
+                }
             }
             Err(_) => {
                 all_ok = false;
@@ -227,6 +289,12 @@ fn zero_heap_allocations_in_transient_hot_loop() {
                         .led_emission_intensity(faer_led_idx)
                         .unwrap_or(0.0),
                 ));
+                if let Some(st) = faer_island.bjt_runtime_state(faer_npn_idx) {
+                    checksum += black_box(st.junc_be.q + st.junc_bc.q);
+                }
+                if let Some(st) = faer_island.bjt_runtime_state(faer_pnp_idx) {
+                    checksum += black_box(st.junc_be.q + st.junc_bc.q);
+                }
             }
             Err(_) => {
                 all_ok = false;

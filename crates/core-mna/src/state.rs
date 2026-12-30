@@ -28,6 +28,24 @@ pub struct InductorBranchState {
 const _: () = assert!(std::mem::size_of::<InductorBranchState>() == 24);
 const _: () = assert!(std::mem::align_of::<InductorBranchState>() == 8);
 
+/// Internal junction state for the Extended Second-Order Transport Ebers-Moll BJT.
+///
+/// `junc_be.dv` / `pnjlim_v_be_ref` and `junc_bc.dv` / `pnjlim_v_bc_ref` store
+/// polarity-normalized intrinsic junction voltages
+/// `(V_1, V_2) = (p * (v_B' - v_E'), p * (v_B' - v_C'))` (`p = +1` NPN, `p = -1` PNP),
+/// ready for `SPEC.md` §3.C.4 thermal power evaluation in Stage 2.3.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BjtRuntimeState {
+    pub junc_be: CapacitorBranchState,
+    pub junc_bc: CapacitorBranchState,
+    pub pnjlim_v_be_ref: f64,
+    pub pnjlim_v_bc_ref: f64,
+}
+
+const _: () = assert!(std::mem::size_of::<BjtRuntimeState>() == 64);
+const _: () = assert!(std::mem::align_of::<BjtRuntimeState>() == 8);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,5 +66,17 @@ mod tests {
         assert_eq!(ind.phi, 0.0);
         assert_eq!(ind.i_l, 0.0);
         assert_eq!(ind.v_l, 0.0);
+    }
+
+    #[test]
+    fn bjt_runtime_state_layout_and_default() {
+        assert_eq!(std::mem::size_of::<BjtRuntimeState>(), 64);
+        assert_eq!(std::mem::align_of::<BjtRuntimeState>(), 8);
+
+        let bjt = BjtRuntimeState::default();
+        assert_eq!(bjt.junc_be, CapacitorBranchState::default());
+        assert_eq!(bjt.junc_bc, CapacitorBranchState::default());
+        assert_eq!(bjt.pnjlim_v_be_ref, 0.0);
+        assert_eq!(bjt.pnjlim_v_bc_ref, 0.0);
     }
 }

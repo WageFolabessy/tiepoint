@@ -26,18 +26,20 @@ pub use devices::{
     potentiometer_ydelta_conductances, stamp_linear_conductance,
 };
 pub use island::{
-    BatteryHandle, DiodeHandle, InductorHandle, IslandBuilder, IslandConfig, IslandStepError,
-    MnaIsland, StepOutcome, compute_conservative_lte_ratio,
+    BatteryHandle, BjtHandle, DiodeHandle, InductorHandle, IslandBuilder, IslandConfig,
+    IslandStepError, MnaIsland, StepOutcome, TIER2_GMIN_LADDER, TIER2_GMIN_MAX,
+    compute_conservative_lte_ratio,
 };
 pub use linear::{HybridLinearWorkspace, LinearSolveError, MAX_STATIC_MNA_DIM, SINGULAR_PIVOT_EPS};
 pub use semiconductor::{
-    DEFAULT_XTI, DiodeModelParams, K_BOLTZMANN, LedColor, PNJLIM_ZERO_REF_FLOOR, PnjlimResult,
-    Q_ELECTRON, SI_BANDGAP_EV, T_NOM_K, VT_NOM, eval_diode_intrinsic, junction_vcrit,
-    led_emission_intensity, pnjlim_bidirectional, poon_gummel_depletion_charge,
-    poon_gummel_depletion_charge_and_cap, scale_saturation_current, thermal_voltage_vt,
+    BjtIntrinsicEval, BjtModelParams, BjtPolarity, DEFAULT_XTI, DiodeModelParams, K_BOLTZMANN,
+    LedColor, PNJLIM_ZERO_REF_FLOOR, PnjlimResult, Q_ELECTRON, SI_BANDGAP_EV, T_NOM_K, VT_NOM,
+    eval_bjt_intrinsic, eval_diode_intrinsic, junction_vcrit, led_emission_intensity,
+    pnjlim_bidirectional, poon_gummel_depletion_charge, poon_gummel_depletion_charge_and_cap,
+    scale_saturation_current, thermal_voltage_vt,
 };
 pub use sim_protocol as protocol;
-pub use state::{CapacitorBranchState, InductorBranchState};
+pub use state::{BjtRuntimeState, CapacitorBranchState, InductorBranchState};
 pub use time::{
     ABSTOL_I, ABSTOL_RATE_LMECH, ABSTOL_RATE_PHI, ABSTOL_RATE_Q, CHGTOL,
     DEFAULT_BDF1_REFRESH_DT_FS, DEFAULT_CSHUNT_F, DEFAULT_STARTUP_RAMP_FS, DT_MAX_FS, DT_MIN_FS,

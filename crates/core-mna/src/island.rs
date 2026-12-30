@@ -14,9 +14,10 @@ use crate::devices::{
 };
 use crate::linear::HybridLinearWorkspace;
 use crate::semiconductor::{
-    DiodeModelParams, T_NOM_K, eval_diode_intrinsic, led_emission_intensity,
+    BjtModelParams, BjtPolarity, DiodeModelParams, T_NOM_K, eval_bjt_intrinsic,
+    eval_diode_intrinsic, led_emission_intensity,
 };
-use crate::state::{CapacitorBranchState, InductorBranchState};
+use crate::state::{BjtRuntimeState, CapacitorBranchState, InductorBranchState};
 use crate::time::{
     ABSTOL_I, ABSTOL_RATE_PHI, ABSTOL_RATE_Q, CHGTOL, DEFAULT_BDF1_REFRESH_DT_FS, DEFAULT_CSHUNT_F,
     DEFAULT_STARTUP_RAMP_FS, DT_MAX_FS, DT_MIN_FS, FLOAT_PIN_GMIN, FemtoClock, NOMINAL_BRANCH_GMIN,
@@ -29,6 +30,23 @@ const MAX_STEP_RETRIES: usize = 48;
 
 /// Damping factors tried in order at a fixed timestep (`SPEC.md` §2.E.3).
 const TIER1_DAMPING_SCHEDULE: [f64; 4] = [1.0, 0.5, 0.25, 0.1];
+
+/// Dynamic branch `Gmin` escalation ladder used during Tier-2 `BDF-1` recovery (`SPEC.md` §2.E.3).
+pub const TIER2_GMIN_LADDER: [f64; 6] = [1e-12, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7];
+
+/// Maximum elevated branch `Gmin` permitted during Tier-2 recovery (S).
+pub const TIER2_GMIN_MAX: f64 = 1e-7;
+
+/// Maximum number of consecutive Tier-2 recovery steps before faulting to Tier 3.
+const MAX_TIER2_RECOVERY_STEPS: u8 = 24;
+
+/// State machine tracking Tier-2 `BDF-1` + dynamic branch `Gmin` recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tier2RecoveryPhase {
+    Inactive,
+    SteppingDown { ladder_idx: usize },
+    FinalNominalBdf1Refresh,
+}
 
 /// Configuration parameters for constructing an [`MnaIsland`].
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +129,19 @@ pub struct DiodeHandle {
     pub pos_prime_node: Option<usize>,
 }
 
+/// Handle returned by [`IslandBuilder::add_bjt_npn`] and [`IslandBuilder::add_bjt_pnp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BjtHandle {
+    pub dev_idx: usize,
+    pub cap_slot_be: usize,
+    pub cap_slot_bc: usize,
+    pub junc_slot_be: usize,
+    pub junc_slot_bc: usize,
+    pub b_prime_node: Option<usize>,
+    pub c_prime_node: Option<usize>,
+    pub e_prime_node: Option<usize>,
+}
+
 /// Pre-build device representation storing local auxiliary offsets so nodes
 /// may be registered in any order before [`IslandBuilder::build`].
 enum PendingDevice {
@@ -189,6 +220,23 @@ enum PendingDevice {
         cap_slot: usize,
         junc_slot: usize,
     },
+    Bjt {
+        polarity: BjtPolarity,
+        base: Option<usize>,
+        collector: Option<usize>,
+        emitter: Option<usize>,
+        b_prime: Option<usize>,
+        c_prime: Option<usize>,
+        e_prime: Option<usize>,
+        params: BjtModelParams,
+        r_contact_b: f64,
+        r_contact_c: f64,
+        r_contact_e: f64,
+        cap_slot_be: usize,
+        cap_slot_bc: usize,
+        junc_slot_be: usize,
+        junc_slot_bc: usize,
+    },
 }
 
 /// Topology builder that allocates all [`MnaIsland`] buffers once off the hot loop.
@@ -253,6 +301,19 @@ impl IslandBuilder {
     ) -> Option<usize> {
         if r_series_ohm == 0.0 && r_contact_anode == 0.0 && r_contact_cathode == 0.0 {
             pos
+        } else {
+            Some(self.alloc_internal_node())
+        }
+    }
+
+    fn allocate_bjt_internal(
+        &mut self,
+        ext: Option<usize>,
+        r_int_ohm: f64,
+        r_contact_ohm: f64,
+    ) -> Option<usize> {
+        if r_int_ohm == 0.0 && r_contact_ohm == 0.0 {
+            ext
         } else {
             Some(self.alloc_internal_node())
         }
@@ -558,6 +619,113 @@ impl IslandBuilder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn add_bjt(
+        &mut self,
+        polarity: BjtPolarity,
+        base: NetId,
+        collector: NetId,
+        emitter: NetId,
+        params: BjtModelParams,
+        r_contact_b: f64,
+        r_contact_c: f64,
+        r_contact_e: f64,
+    ) -> BjtHandle {
+        let b = self.node(base);
+        let c = self.node(collector);
+        let e = self.node(emitter);
+        let b_prime = self.allocate_bjt_internal(b, params.rb_ohm, r_contact_b);
+        let c_prime = self.allocate_bjt_internal(c, params.rc_ohm, r_contact_c);
+        let e_prime = self.allocate_bjt_internal(e, params.re_ohm, r_contact_e);
+        let cap_slot_be = self.cap_count;
+        self.cap_count += 1;
+        let cap_slot_bc = self.cap_count;
+        self.cap_count += 1;
+        let junc_slot_be = self.junc_count;
+        self.junc_count += 1;
+        let junc_slot_bc = self.junc_count;
+        self.junc_count += 1;
+        let dev_idx = self.pending_devices.len();
+        self.pending_devices.push(PendingDevice::Bjt {
+            polarity,
+            base: b,
+            collector: c,
+            emitter: e,
+            b_prime,
+            c_prime,
+            e_prime,
+            params,
+            r_contact_b,
+            r_contact_c,
+            r_contact_e,
+            cap_slot_be,
+            cap_slot_bc,
+            junc_slot_be,
+            junc_slot_bc,
+        });
+        self.device_entities.push(None);
+        BjtHandle {
+            dev_idx,
+            cap_slot_be,
+            cap_slot_bc,
+            junc_slot_be,
+            junc_slot_bc,
+            b_prime_node: b_prime,
+            c_prime_node: c_prime,
+            e_prime_node: e_prime,
+        }
+    }
+
+    /// Adds an NPN BJT, collapsing each internal node `k'` into `k` when
+    /// `r_k == 0.0 && r_contact_k == 0.0` (`SPEC.md` §3.A.1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_bjt_npn(
+        &mut self,
+        base: NetId,
+        collector: NetId,
+        emitter: NetId,
+        params: BjtModelParams,
+        r_contact_b: f64,
+        r_contact_c: f64,
+        r_contact_e: f64,
+    ) -> BjtHandle {
+        self.add_bjt(
+            BjtPolarity::Npn,
+            base,
+            collector,
+            emitter,
+            params,
+            r_contact_b,
+            r_contact_c,
+            r_contact_e,
+        )
+    }
+
+    /// Adds a PNP BJT, collapsing each internal node `k'` into `k` when
+    /// `r_k == 0.0 && r_contact_k == 0.0` (`SPEC.md` §3.A.1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_bjt_pnp(
+        &mut self,
+        base: NetId,
+        collector: NetId,
+        emitter: NetId,
+        params: BjtModelParams,
+        r_contact_b: f64,
+        r_contact_c: f64,
+        r_contact_e: f64,
+    ) -> BjtHandle {
+        self.add_bjt(
+            BjtPolarity::Pnp,
+            base,
+            collector,
+            emitter,
+            params,
+            r_contact_b,
+            r_contact_c,
+            r_contact_e,
+        )
+    }
+
     /// Finalizes the topology, allocates all solver/history/scratch buffers once,
     /// and initializes the island to Cold-Start state.
     pub fn build(self) -> MnaIsland {
@@ -709,6 +877,39 @@ impl IslandBuilder {
                     cap_slot,
                     junc_slot,
                 },
+                PendingDevice::Bjt {
+                    polarity,
+                    base,
+                    collector,
+                    emitter,
+                    b_prime,
+                    c_prime,
+                    e_prime,
+                    params,
+                    r_contact_b,
+                    r_contact_c,
+                    r_contact_e,
+                    cap_slot_be,
+                    cap_slot_bc,
+                    junc_slot_be,
+                    junc_slot_bc,
+                } => DeviceInstance::Bjt {
+                    polarity,
+                    base,
+                    collector,
+                    emitter,
+                    b_prime,
+                    c_prime,
+                    e_prime,
+                    params,
+                    r_contact_b,
+                    r_contact_c,
+                    r_contact_e,
+                    cap_slot_be,
+                    cap_slot_bc,
+                    junc_slot_be,
+                    junc_slot_bc,
+                },
             })
             .collect();
 
@@ -739,6 +940,8 @@ impl IslandBuilder {
 
             last_step_t_n_fs: 0,
             last_step_dt_fs: 0,
+            tier2_phase: Tier2RecoveryPhase::Inactive,
+            tier2_recovery_steps: 0,
 
             devices,
             device_entities: self.device_entities,
@@ -796,6 +999,8 @@ pub struct MnaIsland {
 
     last_step_t_n_fs: u128,
     last_step_dt_fs: u64,
+    tier2_phase: Tier2RecoveryPhase,
+    tier2_recovery_steps: u8,
 
     devices: Vec<DeviceInstance>,
     device_entities: Vec<Option<GenEntityId>>,
@@ -902,6 +1107,7 @@ struct StageEvalConfig {
 struct NewtonStageError {
     code: FaultCode,
     offending_device: Option<GenEntityId>,
+    non_finite_input: bool,
 }
 
 fn resolve_offending_device(
@@ -969,9 +1175,10 @@ fn solve_stage_newton(
     let mut last_err = NewtonStageError {
         code: FaultCode::NewtonDivergenceAtMinDt,
         offending_device: None,
+        non_finite_input: false,
     };
 
-    for &lambda in &TIER1_DAMPING_SCHEDULE {
+    'lambda_loop: for &lambda in &TIER1_DAMPING_SCHEDULE {
         newton_x.copy_from_slice(init_guess);
         for dev in devices {
             dev.seed_junction_refs(init_guess, junc_v_ref);
@@ -1068,6 +1275,7 @@ fn solve_stage_newton(
                             worst_clamp_entity,
                             None,
                         ),
+                        non_finite_input: saw_non_finite,
                     });
                 }
                 for (i, &neg_f) in rhs.iter().enumerate().take(dim) {
@@ -1089,7 +1297,9 @@ fn solve_stage_newton(
                     }
                 }
             }
-            if !residual_finite {
+            if saw_non_finite || !residual_finite {
+                let is_input_nan = saw_non_finite
+                    && (iter == 0 || devices.iter().any(DeviceInstance::has_non_finite_param));
                 last_err = NewtonStageError {
                     code: FaultCode::NewtonDivergenceAtMinDt,
                     offending_device: resolve_offending_device(
@@ -1100,16 +1310,22 @@ fn solve_stage_newton(
                         worst_clamp_entity,
                         worst_row,
                     ),
+                    non_finite_input: is_input_nan,
                 };
+                if is_input_nan {
+                    break 'lambda_loop;
+                }
                 break 'iter_loop;
             }
 
             let delta_x = match ws.solve_in_place() {
                 Ok(sol) => sol,
                 Err(err) => {
-                    let target_row = match err {
-                        crate::linear::LinearSolveError::SingularMatrix { step } => Some(step),
-                        crate::linear::LinearSolveError::NonFiniteInput => worst_row,
+                    let (target_row, non_finite_input) = match err {
+                        crate::linear::LinearSolveError::SingularMatrix { step } => {
+                            (Some(step), false)
+                        }
+                        crate::linear::LinearSolveError::NonFiniteInput => (worst_row, true),
                     };
                     return Err(NewtonStageError {
                         code: err.fault_code(),
@@ -1121,6 +1337,7 @@ fn solve_stage_newton(
                             worst_clamp_entity,
                             target_row,
                         ),
+                        non_finite_input,
                     });
                 }
             };
@@ -1153,6 +1370,7 @@ fn solve_stage_newton(
                         worst_clamp_entity,
                         worst_row,
                     ),
+                    non_finite_input: false,
                 };
                 break 'iter_loop;
             }
@@ -1176,6 +1394,7 @@ fn solve_stage_newton(
                                 worst_clamp_entity,
                                 worst_row,
                             ),
+                            non_finite_input: false,
                         };
                         break 'iter_loop;
                     }
@@ -1225,6 +1444,7 @@ fn solve_stage_newton(
                             worst_clamp_entity,
                             worst_row,
                         ),
+                        non_finite_input: false,
                     };
                     break 'iter_loop;
                 }
@@ -1240,6 +1460,7 @@ fn solve_stage_newton(
                     worst_clamp_entity,
                     worst_row,
                 ),
+                non_finite_input: false,
             };
         }
     }
@@ -1332,6 +1553,83 @@ impl MnaIsland {
         Some(led_emission_intensity(i_st.val, nominal_current_a))
     }
 
+    /// Returns the committed [`BjtRuntimeState`] for `dev_idx`.
+    ///
+    /// `junc_be.dv` / `pnjlim_v_be_ref` and `junc_bc.dv` / `pnjlim_v_bc_ref`
+    /// store polarity-normalized intrinsic junction voltages `(V_1, V_2)`.
+    pub fn bjt_runtime_state(&self, dev_idx: usize) -> Option<BjtRuntimeState> {
+        let (cap_slot_be, cap_slot_bc, junc_slot_be, junc_slot_bc) =
+            match *self.devices.get(dev_idx)? {
+                DeviceInstance::Bjt {
+                    cap_slot_be,
+                    cap_slot_bc,
+                    junc_slot_be,
+                    junc_slot_bc,
+                    ..
+                } => (cap_slot_be, cap_slot_bc, junc_slot_be, junc_slot_bc),
+                _ => return None,
+            };
+        Some(BjtRuntimeState {
+            junc_be: self
+                .cap_states
+                .get(cap_slot_be)
+                .copied()
+                .unwrap_or_default(),
+            junc_bc: self
+                .cap_states
+                .get(cap_slot_bc)
+                .copied()
+                .unwrap_or_default(),
+            pnjlim_v_be_ref: self.junc_v_ref.get(junc_slot_be).copied().unwrap_or(0.0),
+            pnjlim_v_bc_ref: self.junc_v_ref.get(junc_slot_bc).copied().unwrap_or(0.0),
+        })
+    }
+
+    /// Returns polarity-normalized intrinsic junction voltages `(V_1, V_2)`
+    /// for BJT `dev_idx` from committed `sol_np1`.
+    pub fn bjt_junction_voltages(&self, dev_idx: usize) -> Option<(f64, f64)> {
+        let (polarity, b_prime, c_prime, e_prime) = match *self.devices.get(dev_idx)? {
+            DeviceInstance::Bjt {
+                polarity,
+                b_prime,
+                c_prime,
+                e_prime,
+                ..
+            } => (polarity, b_prime, c_prime, e_prime),
+            _ => return None,
+        };
+        let p = polarity.sign();
+        let v_bp = node_voltage(&self.sol_np1, b_prime);
+        let v_cp = node_voltage(&self.sol_np1, c_prime);
+        let v_ep = node_voltage(&self.sol_np1, e_prime);
+        Some((p * (v_bp - v_ep), p * (v_bp - v_cp)))
+    }
+
+    /// Returns physical static terminal currents `(I_B, I_C, I_E)` leaving
+    /// `(B', C', E')` into the intrinsic BJT at committed `sol_np1`.
+    pub fn bjt_static_terminal_currents(&self, dev_idx: usize) -> Option<(f64, f64, f64)> {
+        let (polarity, b_prime, c_prime, e_prime, params) = match *self.devices.get(dev_idx)? {
+            DeviceInstance::Bjt {
+                polarity,
+                b_prime,
+                c_prime,
+                e_prime,
+                ref params,
+                ..
+            } => (polarity, b_prime, c_prime, e_prime, params),
+            _ => return None,
+        };
+        let p = polarity.sign();
+        let v_bp = node_voltage(&self.sol_np1, b_prime);
+        let v_cp = node_voltage(&self.sol_np1, c_prime);
+        let v_ep = node_voltage(&self.sol_np1, e_prime);
+        let eval = eval_bjt_intrinsic(params, T_NOM_K, p * (v_bp - v_ep), p * (v_bp - v_cp));
+        let i_c = p * (eval.i_ct.val - eval.i_bc.val);
+        let i_b = p * (eval.i_be.val + eval.i_bv_ebo.val + eval.i_bc.val);
+        let i_e = -(i_c + i_b);
+        Some((i_b, i_c, i_e))
+    }
+
     /// Requests exactly one `BDF-1` refresh micro-step on the next [`Self::step`].
     pub fn trigger_bdf1_refresh(&mut self) {
         self.force_single_bdf1_refresh = true;
@@ -1378,6 +1676,8 @@ impl MnaIsland {
     pub fn reset_physical_state(&mut self) {
         self.status = IslandStatus::RunningNominal;
         self.active_branch_gmin = self.nominal_branch_gmin;
+        self.tier2_phase = Tier2RecoveryPhase::Inactive;
+        self.tier2_recovery_steps = 0;
 
         self.cap_states.fill(CapacitorBranchState::default());
         self.cap_stage1.fill(CapacitorBranchState::default());
@@ -1468,11 +1768,173 @@ impl MnaIsland {
         y_n + theta * (a1 + theta * a2)
     }
 
+    fn enter_fault_paused(&mut self, err: NewtonStageError) -> IslandStepError {
+        self.active_branch_gmin = self.nominal_branch_gmin;
+        self.tier2_phase = Tier2RecoveryPhase::Inactive;
+        self.tier2_recovery_steps = 0;
+        self.sync_committed_junction_refs();
+        self.status = IslandStatus::FaultPaused {
+            offending_device: err.offending_device,
+            code: err.code,
+        };
+        IslandStepError::FaultPaused(err.code)
+    }
+
+    fn sync_committed_junction_refs(&mut self) {
+        for dev in &self.devices {
+            dev.seed_junction_refs(&self.sol_np1, &mut self.junc_v_ref);
+        }
+    }
+
+    fn solve_bdf1_stage(&mut self, t_end_fs: u128, dt_sec: f64) -> Result<usize, NewtonStageError> {
+        let cfg = StageEvalConfig {
+            stage: IntegrationStage::Bdf1 {
+                alpha_bdf1: 1.0 / dt_sec,
+            },
+            t_base_fs: t_end_fs,
+            substep_offset_fs: 0.0,
+            cold_start_t0_fs: self.cold_start_t0_fs,
+            startup_ramp_fs: self.startup_ramp_fs,
+            active_branch_gmin: self.active_branch_gmin,
+            cshunt_f: self.cshunt_f,
+            num_nodes: self.num_nodes,
+            max_newton_iters: self.max_newton_iters,
+        };
+        solve_stage_newton(
+            cfg,
+            &self.devices,
+            &self.device_entities,
+            &self.floating_pin_nodes,
+            &mut self.linear_workspace,
+            &mut self.newton_x,
+            &mut self.newton_row_scale,
+            &mut self.junc_v_ref,
+            &self.sol_np1,
+            &mut self.cand_sol_np1,
+            &self.cap_states,
+            &self.cap_states,
+            &mut self.cap_stage2,
+            &self.cshunt_states,
+            &self.cshunt_states,
+            &mut self.cshunt_stage2,
+            &self.ind_states,
+            &self.ind_states,
+            &mut self.ind_stage2,
+        )
+    }
+
+    fn commit_bdf1_step(&mut self, t_start_fs: u128, t_end_fs: u128, dt_fs: u64) {
+        // Seed Stage-1 solution linearly so quadratic Dense Output
+        // collapses identically to linear interpolation (`a2 == 0`).
+        for ((g, &yn), &ynp1) in self
+            .cand_sol_gamma
+            .iter_mut()
+            .zip(self.sol_np1.iter())
+            .zip(self.cand_sol_np1.iter())
+        {
+            *g = yn + TR_BDF2_GAMMA * (ynp1 - yn);
+        }
+        self.sol_n.copy_from_slice(&self.sol_np1);
+        self.sol_gamma.copy_from_slice(&self.cand_sol_gamma);
+        self.sol_np1.copy_from_slice(&self.cand_sol_np1);
+        self.cap_states.copy_from_slice(&self.cap_stage2);
+        self.cshunt_states.copy_from_slice(&self.cshunt_stage2);
+        self.ind_states.copy_from_slice(&self.ind_stage2);
+        self.sync_committed_junction_refs();
+
+        self.last_step_t_n_fs = t_start_fs;
+        self.last_step_dt_fs = dt_fs;
+        self.island_time_fs = t_end_fs;
+        self.breakpoints.prune_up_to(t_end_fs);
+        self.force_single_bdf1_refresh = false;
+    }
+
+    fn run_tier2_escalation(
+        &mut self,
+        dt_fs: u64,
+        try_nominal_bdf1_first: bool,
+        start_rung: usize,
+        base_retries: usize,
+        initial_err: NewtonStageError,
+    ) -> Result<StepOutcome, IslandStepError> {
+        if initial_err.non_finite_input || self.tier2_recovery_steps >= MAX_TIER2_RECOVERY_STEPS {
+            return Err(self.enter_fault_paused(initial_err));
+        }
+
+        let t_start_fs = self.island_time_fs;
+        let t_end_fs = t_start_fs.saturating_add(u128::from(dt_fs));
+        let dt_sec = dt_fs_to_sec(dt_fs);
+        let mut last_err = initial_err;
+        self.status = IslandStatus::RecoveryDampedOrBdf1;
+
+        if try_nominal_bdf1_first {
+            self.active_branch_gmin = self.nominal_branch_gmin;
+            match self.solve_bdf1_stage(t_end_fs, dt_sec) {
+                Ok(iters) => {
+                    self.commit_bdf1_step(t_start_fs, t_end_fs, dt_fs);
+                    self.tier2_phase = Tier2RecoveryPhase::Inactive;
+                    self.tier2_recovery_steps = 0;
+                    self.status = IslandStatus::RunningNominal;
+                    self.current_dt_fs = dt_fs.saturating_mul(2).clamp(DT_MIN_FS, DT_MAX_FS);
+                    return Ok(StepOutcome {
+                        t_start_fs,
+                        t_end_fs,
+                        dt_fs,
+                        used_bdf1_refresh: true,
+                        lte_ratio: 0.0,
+                        newton_iters: iters,
+                        retries: base_retries,
+                    });
+                }
+                Err(err) => {
+                    last_err = err;
+                    if err.non_finite_input {
+                        return Err(self.enter_fault_paused(err));
+                    }
+                }
+            }
+        }
+
+        for (idx, &gmin) in TIER2_GMIN_LADDER.iter().enumerate().skip(start_rung) {
+            if gmin <= self.nominal_branch_gmin {
+                continue;
+            }
+            self.active_branch_gmin = gmin;
+            match self.solve_bdf1_stage(t_end_fs, dt_sec) {
+                Ok(iters) => {
+                    self.commit_bdf1_step(t_start_fs, t_end_fs, dt_fs);
+                    self.tier2_recovery_steps = self.tier2_recovery_steps.saturating_add(1);
+                    self.tier2_phase = Tier2RecoveryPhase::SteppingDown { ladder_idx: idx };
+                    self.status = IslandStatus::RecoveryDampedOrBdf1;
+                    self.current_dt_fs = DT_MIN_FS;
+                    return Ok(StepOutcome {
+                        t_start_fs,
+                        t_end_fs,
+                        dt_fs,
+                        used_bdf1_refresh: true,
+                        lte_ratio: 0.0,
+                        newton_iters: iters,
+                        retries: base_retries,
+                    });
+                }
+                Err(err) => {
+                    last_err = err;
+                    if err.non_finite_input {
+                        return Err(self.enter_fault_paused(err));
+                    }
+                }
+            }
+        }
+
+        Err(self.enter_fault_paused(last_err))
+    }
+
     /// Advances the island by one accepted adaptive `TR-BDF2` step (or one
-    /// `BDF-1` refresh micro-step when `force_single_bdf1_refresh` is set).
+    /// `BDF-1` refresh / Tier-2 recovery micro-step when active).
     ///
-    /// Performs zero heap allocations. If convergence fails at `DT_MIN_FS`, the
-    /// island transitions cleanly to `IslandStatus::FaultPaused` without panicking.
+    /// Performs zero heap allocations. If convergence fails past Tier-2
+    /// recovery, the island restores `active_branch_gmin` and transitions
+    /// cleanly to `IslandStatus::FaultPaused` without panicking.
     pub fn step(&mut self) -> Result<StepOutcome, IslandStepError> {
         if let IslandStatus::FaultPaused { code, .. } = self.status {
             return Err(IslandStepError::FaultPaused(code));
@@ -1495,12 +1957,11 @@ impl MnaIsland {
             && self.ind_stage1.len() == self.ind_states.len()
             && self.ind_stage2.len() == self.ind_states.len();
         if !buffers_consistent {
-            let code = FaultCode::SingularJacobianMatrix;
-            self.status = IslandStatus::FaultPaused {
+            return Err(self.enter_fault_paused(NewtonStageError {
+                code: FaultCode::SingularJacobianMatrix,
                 offending_device: None,
-                code,
-            };
-            return Err(IslandStepError::FaultPaused(code));
+                non_finite_input: false,
+            }));
         }
         if dim == 0 {
             let dt_fs = self.breakpoints.clamp_dt(
@@ -1527,6 +1988,76 @@ impl MnaIsland {
             });
         }
 
+        // Tier-2 ramp-down and nominal-Gmin derivative-refresh phases.
+        match self.tier2_phase {
+            Tier2RecoveryPhase::Inactive => {}
+            Tier2RecoveryPhase::SteppingDown { ladder_idx } => {
+                let dt_fs = self
+                    .breakpoints
+                    .clamp_dt(self.island_time_fs, DT_MIN_FS, DT_MIN_FS);
+                let t_start_fs = self.island_time_fs;
+                let t_end_fs = t_start_fs.saturating_add(u128::from(dt_fs));
+                let dt_sec = dt_fs_to_sec(dt_fs);
+                let next_idx = ladder_idx
+                    .checked_sub(1)
+                    .filter(|&i| TIER2_GMIN_LADDER[i] > self.nominal_branch_gmin);
+                let target_gmin = match next_idx {
+                    Some(i) => TIER2_GMIN_LADDER[i],
+                    None => self.nominal_branch_gmin,
+                };
+                self.active_branch_gmin = target_gmin;
+                return match self.solve_bdf1_stage(t_end_fs, dt_sec) {
+                    Ok(iters) => {
+                        self.commit_bdf1_step(t_start_fs, t_end_fs, dt_fs);
+                        self.tier2_phase = match next_idx {
+                            Some(lower) => Tier2RecoveryPhase::SteppingDown { ladder_idx: lower },
+                            None => Tier2RecoveryPhase::FinalNominalBdf1Refresh,
+                        };
+                        self.status = IslandStatus::RecoveryDampedOrBdf1;
+                        self.current_dt_fs = DT_MIN_FS;
+                        Ok(StepOutcome {
+                            t_start_fs,
+                            t_end_fs,
+                            dt_fs,
+                            used_bdf1_refresh: true,
+                            lte_ratio: 0.0,
+                            newton_iters: iters,
+                            retries: 0,
+                        })
+                    }
+                    Err(err) => self.run_tier2_escalation(dt_fs, false, ladder_idx, 1, err),
+                };
+            }
+            Tier2RecoveryPhase::FinalNominalBdf1Refresh => {
+                let dt_fs = self
+                    .breakpoints
+                    .clamp_dt(self.island_time_fs, DT_MIN_FS, DT_MIN_FS);
+                let t_start_fs = self.island_time_fs;
+                let t_end_fs = t_start_fs.saturating_add(u128::from(dt_fs));
+                let dt_sec = dt_fs_to_sec(dt_fs);
+                self.active_branch_gmin = self.nominal_branch_gmin;
+                return match self.solve_bdf1_stage(t_end_fs, dt_sec) {
+                    Ok(iters) => {
+                        self.commit_bdf1_step(t_start_fs, t_end_fs, dt_fs);
+                        self.tier2_phase = Tier2RecoveryPhase::Inactive;
+                        self.tier2_recovery_steps = 0;
+                        self.status = IslandStatus::RunningNominal;
+                        self.current_dt_fs = dt_fs.saturating_mul(2).clamp(DT_MIN_FS, DT_MAX_FS);
+                        Ok(StepOutcome {
+                            t_start_fs,
+                            t_end_fs,
+                            dt_fs,
+                            used_bdf1_refresh: true,
+                            lte_ratio: 0.0,
+                            newton_iters: iters,
+                            retries: 0,
+                        })
+                    }
+                    Err(err) => self.run_tier2_escalation(dt_fs, false, 0, 1, err),
+                };
+            }
+        }
+
         // DAE-consistent single BDF-1 refresh micro-step departing any
         // instantaneous PiecewiseStep edge (t_start_fs > cold_start_t0_fs).
         let auto_step_edge_bdf1 = !self.force_single_bdf1_refresh
@@ -1540,6 +2071,7 @@ impl MnaIsland {
         let mut last_err = NewtonStageError {
             code: FaultCode::NewtonDivergenceAtMinDt,
             offending_device: None,
+            non_finite_input: false,
         };
         let mut trial_dt_fs = if use_bdf1_refresh {
             self.current_dt_fs
@@ -1558,64 +2090,9 @@ impl MnaIsland {
             let t_end_fs = t_start_fs.saturating_add(u128::from(dt_fs));
 
             if use_bdf1_refresh {
-                let cfg = StageEvalConfig {
-                    stage: IntegrationStage::Bdf1 {
-                        alpha_bdf1: 1.0 / dt_sec,
-                    },
-                    t_base_fs: t_end_fs,
-                    substep_offset_fs: 0.0,
-                    cold_start_t0_fs: self.cold_start_t0_fs,
-                    startup_ramp_fs: self.startup_ramp_fs,
-                    active_branch_gmin: self.active_branch_gmin,
-                    cshunt_f: self.cshunt_f,
-                    num_nodes: self.num_nodes,
-                    max_newton_iters: self.max_newton_iters,
-                };
-
-                match solve_stage_newton(
-                    cfg,
-                    &self.devices,
-                    &self.device_entities,
-                    &self.floating_pin_nodes,
-                    &mut self.linear_workspace,
-                    &mut self.newton_x,
-                    &mut self.newton_row_scale,
-                    &mut self.junc_v_ref,
-                    &self.sol_np1,
-                    &mut self.cand_sol_np1,
-                    &self.cap_states,
-                    &self.cap_states,
-                    &mut self.cap_stage2,
-                    &self.cshunt_states,
-                    &self.cshunt_states,
-                    &mut self.cshunt_stage2,
-                    &self.ind_states,
-                    &self.ind_states,
-                    &mut self.ind_stage2,
-                ) {
+                match self.solve_bdf1_stage(t_end_fs, dt_sec) {
                     Ok(iters) => {
-                        // Seed Stage-1 solution linearly so quadratic Dense Output
-                        // collapses identically to linear interpolation (`a2 == 0`).
-                        for ((g, &yn), &ynp1) in self
-                            .cand_sol_gamma
-                            .iter_mut()
-                            .zip(self.sol_np1.iter())
-                            .zip(self.cand_sol_np1.iter())
-                        {
-                            *g = yn + TR_BDF2_GAMMA * (ynp1 - yn);
-                        }
-                        self.sol_n.copy_from_slice(&self.sol_np1);
-                        self.sol_gamma.copy_from_slice(&self.cand_sol_gamma);
-                        self.sol_np1.copy_from_slice(&self.cand_sol_np1);
-                        self.cap_states.copy_from_slice(&self.cap_stage2);
-                        self.cshunt_states.copy_from_slice(&self.cshunt_stage2);
-                        self.ind_states.copy_from_slice(&self.ind_stage2);
-
-                        self.last_step_t_n_fs = t_start_fs;
-                        self.last_step_dt_fs = dt_fs;
-                        self.island_time_fs = t_end_fs;
-                        self.breakpoints.prune_up_to(t_end_fs);
-                        self.force_single_bdf1_refresh = false;
+                        self.commit_bdf1_step(t_start_fs, t_end_fs, dt_fs);
                         self.status = IslandStatus::RunningNominal;
                         self.current_dt_fs = dt_fs.saturating_mul(2).clamp(DT_MIN_FS, DT_MAX_FS);
 
@@ -1631,12 +2108,11 @@ impl MnaIsland {
                     }
                     Err(err) => {
                         last_err = err;
+                        if err.non_finite_input {
+                            return Err(self.enter_fault_paused(err));
+                        }
                         if dt_fs <= DT_MIN_FS || trial_dt_fs <= DT_MIN_FS {
-                            self.status = IslandStatus::FaultPaused {
-                                offending_device: err.offending_device,
-                                code: err.code,
-                            };
-                            return Err(IslandStepError::FaultPaused(err.code));
+                            return self.run_tier2_escalation(dt_fs, false, 0, attempt + 1, err);
                         }
                         self.status = IslandStatus::RecoveryDampedOrBdf1;
                         trial_dt_fs = (dt_fs / 4).min(dt_fs.saturating_sub(1)).max(DT_MIN_FS);
@@ -1683,12 +2159,11 @@ impl MnaIsland {
                 Ok(iters) => iters,
                 Err(err) => {
                     last_err = err;
+                    if err.non_finite_input {
+                        return Err(self.enter_fault_paused(err));
+                    }
                     if dt_fs <= DT_MIN_FS || trial_dt_fs <= DT_MIN_FS {
-                        self.status = IslandStatus::FaultPaused {
-                            offending_device: err.offending_device,
-                            code: err.code,
-                        };
-                        return Err(IslandStepError::FaultPaused(err.code));
+                        return self.run_tier2_escalation(dt_fs, true, 0, attempt + 1, err);
                     }
                     self.status = IslandStatus::RecoveryDampedOrBdf1;
                     trial_dt_fs = (dt_fs / 4).min(dt_fs.saturating_sub(1)).max(DT_MIN_FS);
@@ -1736,12 +2211,11 @@ impl MnaIsland {
                 Ok(iters) => iters,
                 Err(err) => {
                     last_err = err;
+                    if err.non_finite_input {
+                        return Err(self.enter_fault_paused(err));
+                    }
                     if dt_fs <= DT_MIN_FS || trial_dt_fs <= DT_MIN_FS {
-                        self.status = IslandStatus::FaultPaused {
-                            offending_device: err.offending_device,
-                            code: err.code,
-                        };
-                        return Err(IslandStepError::FaultPaused(err.code));
+                        return self.run_tier2_escalation(dt_fs, true, 0, attempt + 1, err);
                     }
                     self.status = IslandStatus::RecoveryDampedOrBdf1;
                     trial_dt_fs = (dt_fs / 4).min(dt_fs.saturating_sub(1)).max(DT_MIN_FS);
@@ -1765,12 +2239,11 @@ impl MnaIsland {
 
             if !r_lte.is_finite() || (r_lte > 1.0 && dt_fs > DT_MIN_FS) {
                 if !r_lte.is_finite() && dt_fs <= DT_MIN_FS {
-                    let code = FaultCode::NewtonDivergenceAtMinDt;
-                    self.status = IslandStatus::FaultPaused {
+                    return Err(self.enter_fault_paused(NewtonStageError {
+                        code: FaultCode::NewtonDivergenceAtMinDt,
                         offending_device: None,
-                        code,
-                    };
-                    return Err(IslandStepError::FaultPaused(code));
+                        non_finite_input: true,
+                    }));
                 }
                 trial_dt_fs = if !r_lte.is_finite() {
                     (dt_fs / 4).min(dt_fs.saturating_sub(1)).max(DT_MIN_FS)
@@ -1790,6 +2263,7 @@ impl MnaIsland {
             self.cap_states.copy_from_slice(&self.cap_stage2);
             self.cshunt_states.copy_from_slice(&self.cshunt_stage2);
             self.ind_states.copy_from_slice(&self.ind_stage2);
+            self.sync_committed_junction_refs();
 
             self.last_step_t_n_fs = t_start_fs;
             self.last_step_dt_fs = dt_fs;
@@ -1821,11 +2295,7 @@ impl MnaIsland {
             });
         }
 
-        self.status = IslandStatus::FaultPaused {
-            offending_device: last_err.offending_device,
-            code: last_err.code,
-        };
-        Err(IslandStepError::FaultPaused(last_err.code))
+        Err(self.enter_fault_paused(last_err))
     }
 }
 
@@ -3307,6 +3777,697 @@ mod tests {
             i_r.status,
             IslandStatus::FaultPaused {
                 offending_device: Some(bad_res_id),
+                code: FaultCode::NewtonDivergenceAtMinDt,
+            }
+        );
+    }
+
+    #[test]
+    fn bjt_internal_node_collapsing_and_contact_folding_equivalence() {
+        let cfg = IslandConfig {
+            cshunt_f: 0.0,
+            nominal_branch_gmin: 1e-12,
+            startup_ramp_fs: 0,
+            initial_dt_fs: 1_000_000_000,
+            max_newton_iters: 30,
+        };
+
+        // Partial collapsing: only RC != 0 allocates an internal node.
+        let mut partial = BjtModelParams::preset_2n2222a();
+        partial.rb_ohm = 0.0;
+        partial.rc_ohm = 2.0;
+        partial.re_ohm = 0.0;
+        let mut bp = IslandBuilder::new(0, NetId(0), cfg);
+        let h_partial = bp.add_bjt_npn(NetId(1), NetId(2), NetId(0), partial, 0.0, 0.0, 0.0);
+        let ip = bp.build();
+        assert_eq!(ip.num_nodes(), 3); // NetId(1), NetId(2), c_prime
+        assert_eq!(h_partial.b_prime_node, Some(0));
+        assert!(h_partial.c_prime_node.is_some() && h_partial.c_prime_node != Some(1));
+        assert_eq!(h_partial.e_prime_node, None);
+
+        // Full equivalence: folded BJT (RB, RC, RE + contact resistances) vs
+        // collapsed zero-R BJT with explicit external resistors.
+        let p_folded = BjtModelParams::preset_2n2222a();
+        let (rcb, rcc, rce) = (0.08, 0.07, 0.09);
+
+        let mut b_fold = IslandBuilder::new(1, NetId(0), cfg);
+        b_fold.add_battery_dc_with_esr(NetId(1), NetId(0), 5.0, 0.0, 0.0, 0.0);
+        b_fold.add_battery_dc_with_esr(NetId(2), NetId(0), 2.0, 0.0, 0.0, 0.0);
+        b_fold.add_resistor(NetId(1), NetId(3), 1_000.0, 0.0, 0.0);
+        b_fold.add_resistor(NetId(2), NetId(4), 10_000.0, 0.0, 0.0);
+        b_fold.add_resistor(NetId(5), NetId(0), 100.0, 0.0, 0.0);
+        let h_fold = b_fold.add_bjt_npn(NetId(4), NetId(3), NetId(5), p_folded, rcb, rcc, rce);
+        let mut i_fold = b_fold.build();
+        // 5 external + 2 aux + 3 internal = 10 total.
+        assert_eq!(i_fold.num_nodes(), 8);
+
+        let mut p_zero = p_folded;
+        p_zero.rb_ohm = 0.0;
+        p_zero.rc_ohm = 0.0;
+        p_zero.re_ohm = 0.0;
+        let mut b_exp = IslandBuilder::new(2, NetId(0), cfg);
+        b_exp.add_battery_dc_with_esr(NetId(1), NetId(0), 5.0, 0.0, 0.0, 0.0);
+        b_exp.add_battery_dc_with_esr(NetId(2), NetId(0), 2.0, 0.0, 0.0, 0.0);
+        b_exp.add_resistor(NetId(1), NetId(3), 1_000.0, 0.0, 0.0);
+        b_exp.add_resistor(NetId(2), NetId(4), 10_000.0, 0.0, 0.0);
+        b_exp.add_resistor(NetId(5), NetId(0), 100.0, 0.0, 0.0);
+        b_exp.add_resistor(NetId(4), NetId(6), p_folded.rb_ohm + rcb, 0.0, 0.0);
+        b_exp.add_resistor(NetId(3), NetId(7), p_folded.rc_ohm + rcc, 0.0, 0.0);
+        b_exp.add_resistor(NetId(5), NetId(8), p_folded.re_ohm + rce, 0.0, 0.0);
+        let h_exp = b_exp.add_bjt_npn(NetId(6), NetId(7), NetId(8), p_zero, 0.0, 0.0, 0.0);
+        let mut i_exp = b_exp.build();
+        assert_eq!(i_exp.num_nodes(), 8);
+
+        advance_until(&mut i_fold, 50_000_000_000, 5_000);
+        advance_until(&mut i_exp, 50_000_000_000, 5_000);
+
+        for node in 0..5 {
+            assert!(
+                (i_fold.sol_np1[node] - i_exp.sol_np1[node]).abs() <= 1e-10,
+                "node {node} mismatch: {} vs {}",
+                i_fold.sol_np1[node],
+                i_exp.sol_np1[node]
+            );
+        }
+        let (v1_f, v2_f) = i_fold.bjt_junction_voltages(h_fold.dev_idx).unwrap();
+        let (v1_e, v2_e) = i_exp.bjt_junction_voltages(h_exp.dev_idx).unwrap();
+        assert!((v1_f - v1_e).abs() <= 1e-10);
+        assert!((v2_f - v2_e).abs() <= 1e-10);
+    }
+
+    #[test]
+    fn bjt_npn_and_pnp_dc_active_saturation_early_and_high_injection() {
+        let cfg = IslandConfig {
+            cshunt_f: 0.0,
+            nominal_branch_gmin: 1e-12,
+            startup_ramp_fs: 0,
+            initial_dt_fs: 1_000_000_000,
+            max_newton_iters: 30,
+        };
+
+        // NPN (2N2222A) forward-active: V_CC = 5 V, R_C = 1 kOhm, V_BB = 2 V, R_B = 100 kOhm.
+        let npn = BjtModelParams::preset_2n2222a();
+        let mut b_act = IslandBuilder::new(0, NetId(0), cfg);
+        b_act.add_battery_dc_with_esr(NetId(1), NetId(0), 5.0, 0.0, 0.0, 0.0);
+        b_act.add_battery_dc_with_esr(NetId(2), NetId(0), 2.0, 0.0, 0.0, 0.0);
+        b_act.add_resistor(NetId(1), NetId(3), 1_000.0, 0.0, 0.0);
+        b_act.add_resistor(NetId(2), NetId(4), 100_000.0, 0.0, 0.0);
+        let h_act = b_act.add_bjt_npn(NetId(4), NetId(3), NetId(0), npn, 0.0, 0.0, 0.0);
+        let mut i_act = b_act.build();
+        advance_until(&mut i_act, 100_000_000_000, 5_000);
+        let (ib, ic, ie) = i_act.bjt_static_terminal_currents(h_act.dev_idx).unwrap();
+        let beta_eff = ic / ib;
+        assert!(ib > 0.0 && ic > 0.0 && ie < 0.0);
+        assert!(
+            (ib + ic + ie).abs() <= 1e-15,
+            "KCL violated: ib+ic+ie={}",
+            ib + ic + ie
+        );
+        assert!(
+            (beta_eff - npn.bf).abs() / npn.bf < 0.08,
+            "unexpected NPN active beta_eff={beta_eff} vs bf={}",
+            npn.bf
+        );
+
+        // NPN saturation: V_BB = 5 V, R_B = 10 kOhm, R_C = 1 kOhm.
+        let mut b_sat = IslandBuilder::new(1, NetId(0), cfg);
+        b_sat.add_battery_dc_with_esr(NetId(1), NetId(0), 5.0, 0.0, 0.0, 0.0);
+        b_sat.add_resistor(NetId(1), NetId(3), 1_000.0, 0.0, 0.0);
+        b_sat.add_resistor(NetId(1), NetId(4), 10_000.0, 0.0, 0.0);
+        let h_sat = b_sat.add_bjt_npn(NetId(4), NetId(3), NetId(0), npn, 0.0, 0.0, 0.0);
+        let mut i_sat = b_sat.build();
+        advance_until(&mut i_sat, 100_000_000_000, 5_000);
+        let v_ce_sat = i_sat.sol_np1[1];
+        let (v1_sat, v2_sat) = i_sat.bjt_junction_voltages(h_sat.dev_idx).unwrap();
+        assert!(
+            v1_sat > 0.5 && v2_sat > 0.3,
+            "expected both junctions forward in sat"
+        );
+        assert!(
+            (0.02..=0.25).contains(&v_ce_sat),
+            "expected V_CE(sat) in [0.02, 0.25] V, got {v_ce_sat}"
+        );
+
+        // PNP (2N2907A) mirrored forward-active & saturation (emitter at +5 V).
+        let pnp = BjtModelParams::preset_2n2907a();
+        let mut b_pnp = IslandBuilder::new(2, NetId(0), cfg);
+        b_pnp.add_battery_dc_with_esr(NetId(1), NetId(0), 5.0, 0.0, 0.0, 0.0);
+        b_pnp.add_battery_dc_with_esr(NetId(2), NetId(0), 3.0, 0.0, 0.0, 0.0);
+        b_pnp.add_resistor(NetId(3), NetId(0), 1_000.0, 0.0, 0.0);
+        b_pnp.add_resistor(NetId(2), NetId(4), 100_000.0, 0.0, 0.0);
+        let h_pnp = b_pnp.add_bjt_pnp(NetId(4), NetId(3), NetId(1), pnp, 0.0, 0.0, 0.0);
+        let mut i_pnp = b_pnp.build();
+        advance_until(&mut i_pnp, 100_000_000_000, 5_000);
+        let (ib_p, ic_p, ie_p) = i_pnp.bjt_static_terminal_currents(h_pnp.dev_idx).unwrap();
+        let (v1_p, v2_p) = i_pnp.bjt_junction_voltages(h_pnp.dev_idx).unwrap();
+        let st_p = i_pnp.bjt_runtime_state(h_pnp.dev_idx).unwrap();
+        assert!(
+            v1_p > 0.5 && v2_p < -1.0,
+            "PNP junctions must be polarity-normalized"
+        );
+        assert!((st_p.pnjlim_v_be_ref - v1_p).abs() <= 1e-12);
+        assert!((st_p.pnjlim_v_bc_ref - v2_p).abs() <= 1e-12);
+        assert!(ib_p < 0.0 && ic_p < 0.0 && ie_p > 0.0);
+        let beta_p = ic_p / ib_p;
+        assert!(
+            (beta_p - pnp.bf).abs() / pnp.bf < 0.08,
+            "unexpected PNP active beta_eff={beta_p} vs bf={}",
+            pnp.bf
+        );
+
+        // Early-effect slope dI_C / dV_CE ~ I_C / V_AF at fixed V_BE.
+        let run_ic_at_vce = |vce: f64| -> f64 {
+            let mut b = IslandBuilder::new(3, NetId(0), cfg);
+            b.add_battery_dc_with_esr(NetId(1), NetId(0), 0.65, 0.0, 0.0, 0.0);
+            b.add_battery_dc_with_esr(NetId(2), NetId(0), vce, 0.0, 0.0, 0.0);
+            let h = b.add_bjt_npn(NetId(1), NetId(2), NetId(0), npn, 0.0, 0.0, 0.0);
+            let mut island = b.build();
+            advance_until(&mut island, 50_000_000_000, 5_000);
+            island.bjt_static_terminal_currents(h.dev_idx).unwrap().1
+        };
+        let ic_lo = run_ic_at_vce(2.0);
+        let ic_hi = run_ic_at_vce(10.0);
+        let slope = (ic_hi - ic_lo) / 8.0;
+        let expected_slope = ic_lo / (npn.vaf_v + 2.0 - 0.65);
+        assert!(
+            (slope - expected_slope).abs() / expected_slope < 0.05,
+            "Early slope mismatch: got {slope}, expected ~{expected_slope}"
+        );
+
+        // High-injection beta roll-off when I_C > I_KF (0.2847 A).
+        let mut b_hi = IslandBuilder::new(4, NetId(0), cfg);
+        b_hi.add_battery_dc_with_esr(NetId(1), NetId(0), 1.05, 0.0, 0.0, 0.0);
+        b_hi.add_battery_dc_with_esr(NetId(2), NetId(0), 5.0, 0.0, 0.0, 0.0);
+        let h_hi = b_hi.add_bjt_npn(NetId(1), NetId(2), NetId(0), npn, 0.0, 0.0, 0.0);
+        let mut i_hi = b_hi.build();
+        advance_until(&mut i_hi, 50_000_000_000, 5_000);
+        let (ib_hi, ic_hi_inj, _) = i_hi.bjt_static_terminal_currents(h_hi.dev_idx).unwrap();
+        assert!(ic_hi_inj > npn.ikf_a);
+        assert!(
+            ic_hi_inj / ib_hi < 0.6 * npn.bf,
+            "expected high-injection beta roll-off, got {}",
+            ic_hi_inj / ib_hi
+        );
+
+        // Open-base floating-pin conditioning without ground leakage.
+        let mut b_open = IslandBuilder::new(5, NetId(0), cfg);
+        b_open.add_battery_dc_with_esr(NetId(1), NetId(0), 5.0, 0.0, 0.0, 0.0);
+        b_open.add_resistor(NetId(1), NetId(2), 1_000.0, 0.0, 0.0);
+        let h_open = b_open.add_bjt_npn(NetId(3), NetId(2), NetId(0), npn, 0.08, 0.08, 0.08);
+        let mut i_open = b_open.build();
+        advance_until(&mut i_open, 500_000_000_000, 5_000);
+        assert_eq!(i_open.status, IslandStatus::RunningNominal);
+        let v_c_open = i_open.sol_np1[1];
+        assert!(
+            (v_c_open - 5.0).abs() < 1e-3,
+            "open-base BJT should remain cutoff near 5 V, got {v_c_open}"
+        );
+        let (v1_o, v2_o) = i_open.bjt_junction_voltages(h_open.dev_idx).unwrap();
+        assert!(v1_o.is_finite() && v2_o.is_finite());
+    }
+
+    #[test]
+    fn bjt_bv_ebo_reverse_breakdown_clamping_npn_and_pnp() {
+        let cfg = IslandConfig {
+            cshunt_f: 0.0,
+            nominal_branch_gmin: 1e-12,
+            startup_ramp_fs: 0,
+            initial_dt_fs: 1_000_000_000,
+            max_newton_iters: 30,
+        };
+
+        // NPN 2N2222A: BV_EBO = 6.0 V, R_BV = 10 Ohm, driven by -15 V through 1 kOhm (collector open).
+        let npn = BjtModelParams::preset_2n2222a();
+        let mut b_npn = IslandBuilder::new(0, NetId(0), cfg);
+        b_npn.add_battery_dc_with_esr(NetId(1), NetId(0), -15.0, 0.0, 0.0, 0.0);
+        b_npn.add_resistor(NetId(1), NetId(2), 1_000.0, 0.0, 0.0);
+        let h_npn = b_npn.add_bjt_npn(NetId(2), NetId(3), NetId(0), npn, 0.0, 0.0, 0.0);
+        let mut i_npn = b_npn.build();
+        advance_until(&mut i_npn, 50_000_000_000, 5_000);
+        assert_eq!(i_npn.status, IslandStatus::RunningNominal);
+        let (v1_npn, _) = i_npn.bjt_junction_voltages(h_npn.dev_idx).unwrap();
+        let (ib_npn, _, _) = i_npn.bjt_static_terminal_currents(h_npn.dev_idx).unwrap();
+        assert!(
+            ib_npn < -8.0e-3,
+            "expected NPN breakdown current < -8 mA, got {ib_npn}"
+        );
+        assert!(
+            v1_npn < -npn.bv_ebo_v && v1_npn > -(npn.bv_ebo_v + 0.25),
+            "expected NPN V_BE clamped near -6.0 V, got {v1_npn}"
+        );
+
+        // PNP 2N2907A: BV_EBO = 5.5 V, driven by +15 V through 1 kOhm (emitter at GND, collector open).
+        let pnp = BjtModelParams::preset_2n2907a();
+        let mut b_pnp = IslandBuilder::new(1, NetId(0), cfg);
+        b_pnp.add_battery_dc_with_esr(NetId(1), NetId(0), 15.0, 0.0, 0.0, 0.0);
+        b_pnp.add_resistor(NetId(1), NetId(2), 1_000.0, 0.0, 0.0);
+        let h_pnp = b_pnp.add_bjt_pnp(NetId(2), NetId(3), NetId(0), pnp, 0.0, 0.0, 0.0);
+        let mut i_pnp = b_pnp.build();
+        advance_until(&mut i_pnp, 50_000_000_000, 5_000);
+        assert_eq!(i_pnp.status, IslandStatus::RunningNominal);
+        let (v1_pnp, _) = i_pnp.bjt_junction_voltages(h_pnp.dev_idx).unwrap();
+        let (ib_pnp, _, _) = i_pnp.bjt_static_terminal_currents(h_pnp.dev_idx).unwrap();
+        assert!(
+            ib_pnp > 8.0e-3,
+            "expected PNP breakdown current > 8 mA, got {ib_pnp}"
+        );
+        assert!(
+            v1_pnp < -pnp.bv_ebo_v && v1_pnp > -(pnp.bv_ebo_v + 0.25),
+            "expected PNP V_1 clamped near -5.5 V, got {v1_pnp}"
+        );
+    }
+
+    #[test]
+    fn bjt_nonlinear_charge_conservation_randomized_dt() {
+        // Simple deterministic SplitMix64 PRNG for randomized timestep bounds.
+        let mut rng_state = 0x51A6_2026_B170_C0DE_u64;
+        let mut next_dt_fs = || -> u64 {
+            rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng_state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            200_000 + (z % 4_000_000_000) // 0.2 ns .. ~4 us
+        };
+
+        // Sub-check (a): Pure nonlinear depletion conservation for BOTH NPN and PNP.
+        for (polarity, preset) in [
+            (BjtPolarity::Npn, BjtModelParams::preset_2n2222a()),
+            (BjtPolarity::Pnp, BjtModelParams::preset_2n2907a()),
+        ] {
+            let p = polarity.sign();
+            let mut dep = preset;
+            dep.is0_a = 0.0;
+            dep.bv_ebo_v = f64::INFINITY;
+            dep.rb_ohm = 0.0;
+            dep.rc_ohm = 0.0;
+            dep.re_ohm = 0.0;
+            let cfg = IslandConfig {
+                cshunt_f: 0.0,
+                nominal_branch_gmin: 0.0,
+                startup_ramp_fs: 0,
+                initial_dt_fs: 500_000_000,
+                max_newton_iters: 30,
+            };
+            let mut b = IslandBuilder::new(0, NetId(0), cfg);
+            b.add_voltage_source_with_esr(
+                NetId(1),
+                NetId(0),
+                VoltageWaveform::Sinusoid {
+                    v_dc: 0.0,
+                    v_amp: 3.0,
+                    freq_hz: 200_000.0,
+                    phase_rad: 0.0,
+                    apply_startup_ramp: false,
+                },
+                0.0,
+                0.0,
+                0.0,
+            );
+            b.add_resistor(NetId(1), NetId(2), 100.0, 0.0, 0.0);
+            let h = match polarity {
+                BjtPolarity::Npn => b.add_bjt_npn(NetId(2), NetId(3), NetId(4), dep, 0.0, 0.0, 0.0),
+                BjtPolarity::Pnp => b.add_bjt_pnp(NetId(2), NetId(3), NetId(4), dep, 0.0, 0.0, 0.0),
+            };
+            let c_ref_c = b.add_capacitor(NetId(3), NetId(0), 20.0e-12, 0.0, 0.0);
+            let c_ref_e = b.add_capacitor(NetId(4), NetId(0), 25.0e-12, 0.0, 0.0);
+            let mut island = b.build();
+
+            let mut max_err_e = 0.0_f64;
+            let mut max_err_c = 0.0_f64;
+            let t_end = 10_000_000_000_u128; // 10 us (2 full cycles)
+            let mut steps = 0usize;
+            while island.island_time_fs < t_end {
+                let cap_dt = next_dt_fs();
+                island.current_dt_fs = island.current_dt_fs.min(cap_dt);
+                assert!(island.step().is_ok());
+                let st = island.bjt_runtime_state(h.dev_idx).unwrap();
+                let q_e = island.cap_state(c_ref_e).unwrap().q;
+                let q_c = island.cap_state(c_ref_c).unwrap().q;
+                max_err_e = max_err_e.max((q_e - p * st.junc_be.q).abs());
+                max_err_c = max_err_c.max((q_c - p * st.junc_bc.q).abs());
+                steps += 1;
+                assert!(steps < 5_000);
+            }
+            assert!(
+                max_err_e <= 1e-13,
+                "{polarity:?} BE depletion conservation error={max_err_e}"
+            );
+            assert!(
+                max_err_c <= 1e-13,
+                "{polarity:?} BC depletion conservation error={max_err_c}"
+            );
+        }
+
+        // Sub-check (b): Active coupled transcapacitance cycle returning smoothly to 0 V rest.
+        let active = BjtModelParams::preset_2n2222a();
+        let cfg = IslandConfig {
+            cshunt_f: 0.0,
+            nominal_branch_gmin: 1e-12,
+            startup_ramp_fs: 0,
+            initial_dt_fs: 100_000_000,
+            max_newton_iters: 30,
+        };
+        let mut b = IslandBuilder::new(1, NetId(0), cfg);
+        let src_b_idx = 0usize;
+        let src_c_idx = 1usize;
+        b.add_voltage_source_with_esr(
+            NetId(1),
+            NetId(0),
+            VoltageWaveform::PiecewiseStep {
+                v_initial: 0.0,
+                v_final: 0.72,
+                t_start_fs: 0,
+                t_rise_fs: 1_000_000_000,
+            },
+            0.0,
+            0.0,
+            0.0,
+        );
+        b.add_voltage_source_with_esr(
+            NetId(2),
+            NetId(0),
+            VoltageWaveform::PiecewiseStep {
+                v_initial: 0.0,
+                v_final: 5.0,
+                t_start_fs: 0,
+                t_rise_fs: 1_000_000_000,
+            },
+            0.0,
+            0.0,
+            0.0,
+        );
+        b.add_resistor(NetId(1), NetId(3), 100.0, 0.0, 0.0);
+        b.add_resistor(NetId(2), NetId(4), 100.0, 0.0, 0.0);
+        let h = b.add_bjt_npn(NetId(3), NetId(4), NetId(0), active, 0.0, 0.0, 0.0);
+        let mut island = b.build();
+
+        // Phase 1: drive into forward-active where cross-transcapacitance dQ_BE/dV_2 is active.
+        let t1 = 2_000_000_000_u128;
+        while island.island_time_fs < t1 {
+            island.current_dt_fs = island.current_dt_fs.min(next_dt_fs());
+            assert!(island.step().is_ok());
+        }
+        let (v1_pk, v2_pk) = island.bjt_junction_voltages(h.dev_idx).unwrap();
+        let eval_pk = eval_bjt_intrinsic(&active, T_NOM_K, v1_pk, v2_pk);
+        assert!(
+            eval_pk.q_be.d_v2.abs() > 1e-16,
+            "expected non-zero cross-transcapacitance during active cycle"
+        );
+
+        // Phase 2: modulate collector while active across randomized dt.
+        island.set_source_waveform(
+            src_c_idx,
+            VoltageWaveform::Sinusoid {
+                v_dc: 3.0,
+                v_amp: 2.0,
+                freq_hz: 250_000.0,
+                phase_rad: 0.0,
+                apply_startup_ramp: false,
+            },
+        );
+        let t2 = 6_000_000_000_u128;
+        while island.island_time_fs < t2 {
+            island.current_dt_fs = island.current_dt_fs.min(next_dt_fs());
+            assert!(island.step().is_ok());
+        }
+
+        // Phase 3: return both Base and Collector smoothly to 0 V rest.
+        let (v1_now, v2_now) = island.bjt_junction_voltages(h.dev_idx).unwrap();
+        assert!(v1_now.is_finite() && v2_now.is_finite());
+        let v_c_now = island.sol_np1[1];
+        island.set_source_waveform(
+            src_b_idx,
+            VoltageWaveform::PiecewiseStep {
+                v_initial: 0.72,
+                v_final: 0.0,
+                t_start_fs: t2,
+                t_rise_fs: 1_000_000_000,
+            },
+        );
+        island.set_source_waveform(
+            src_c_idx,
+            VoltageWaveform::PiecewiseStep {
+                v_initial: v_c_now,
+                v_final: 0.0,
+                t_start_fs: t2,
+                t_rise_fs: 1_000_000_000,
+            },
+        );
+        advance_until(&mut island, 20_000_000_000, 10_000);
+        let st_end = island.bjt_runtime_state(h.dev_idx).unwrap();
+        assert!(
+            st_end.junc_be.q.abs() <= 1e-13,
+            "BE charge ratcheted after active cycle: {}",
+            st_end.junc_be.q
+        );
+        assert!(
+            st_end.junc_bc.q.abs() <= 1e-13,
+            "BC charge ratcheted after active cycle: {}",
+            st_end.junc_bc.q
+        );
+    }
+
+    #[test]
+    fn bjt_common_emitter_inverter_switching_transient() {
+        let cfg = IslandConfig {
+            cshunt_f: 0.5e-12,
+            nominal_branch_gmin: 1e-12,
+            startup_ramp_fs: 0,
+            initial_dt_fs: 5_000_000_000,
+            max_newton_iters: 30,
+        };
+        let npn = BjtModelParams::preset_2n2222a();
+        let mut b = IslandBuilder::new(0, NetId(0), cfg);
+        b.add_battery_dc_with_esr(NetId(1), NetId(0), 5.0, 0.0, 0.0, 0.0);
+        b.add_voltage_source_with_esr(
+            NetId(2),
+            NetId(0),
+            VoltageWaveform::PiecewiseStep {
+                v_initial: 0.0,
+                v_final: 5.0,
+                t_start_fs: 500_000_000_000, // 500 ns
+                t_rise_fs: 10_000_000_000,   // 10 ns
+            },
+            0.0,
+            0.0,
+            0.0,
+        );
+        b.add_resistor(NetId(1), NetId(3), 1_000.0, 0.0, 0.0);
+        b.add_resistor(NetId(2), NetId(4), 10_000.0, 0.0, 0.0);
+        b.add_bjt_npn(NetId(4), NetId(3), NetId(0), npn, 0.08, 0.08, 0.08);
+        let mut island = b.build();
+
+        // Before input edge: cutoff, V_C ~= 5.0 V.
+        advance_until(&mut island, 400_000_000_000, 5_000);
+        assert!((island.sol_np1[2] - 5.0).abs() < 1e-2);
+
+        // After rising edge: saturation, V_C < 0.25 V.
+        advance_until(&mut island, 1_500_000_000_000, 10_000);
+        assert!(island.sol_np1[2] < 0.25);
+
+        // Turn off input and confirm recovery back to cutoff (~5.0 V).
+        let t_off = 1_500_000_000_000_u128;
+        island.set_source_waveform(
+            1,
+            VoltageWaveform::PiecewiseStep {
+                v_initial: 5.0,
+                v_final: 0.0,
+                t_start_fs: t_off,
+                t_rise_fs: 10_000_000_000,
+            },
+        );
+        advance_until(&mut island, 3_500_000_000_000, 10_000);
+        assert!((island.sol_np1[2] - 5.0).abs() < 1e-2);
+        assert_eq!(island.status, IslandStatus::RunningNominal);
+    }
+
+    #[test]
+    fn tier2_bdf1_gmin_recovery_escalates_and_returns_to_nominal() {
+        // Analytically matched stiff Gmin-stepping case accounting for `ResistorCarbon`
+        // also stamping `active_branch_gmin` across (1, 2): at high `Gmin`, `R` and diode
+        // form a 50/50 divider (`v_hat_0 = 0.55 V < V_crit ≈ 0.84 V`) that converges within
+        // `max_newton_iters = 8`. At nominal `Gmin = 1e-12 S`, `v_hat_0 ≈ 1.01 V > V_crit`
+        // triggers `pnjlim` beyond 8 iterations, forcing Tier-2 escalation, clean ramp-down
+        // across every decade, `FinalNominalBdf1Refresh`, and resumed `TR-BDF2`.
+        let stiff_diode = DiodeModelParams {
+            is0_a: 1e-16,
+            n_ideality: 1.0,
+            r_series_ohm: 0.0,
+            bv_v: None,
+            r_bv_ohm: 10.0,
+            cj0_f: 0.0,
+            vj_v: 0.7,
+            m_grading: 0.333,
+            fc_coeff: 0.5,
+            tt_s: 0.0,
+            eg_ev: crate::semiconductor::SI_BANDGAP_EV,
+            xti: crate::semiconductor::DEFAULT_XTI,
+        };
+        for use_branch_b in [false, true] {
+            let cfg = IslandConfig {
+                cshunt_f: 0.0,
+                nominal_branch_gmin: 1e-12,
+                startup_ramp_fs: 0,
+                initial_dt_fs: DT_MIN_FS,
+                max_newton_iters: 8,
+            };
+            let mut b = IslandBuilder::new(u16::from(use_branch_b), NetId(0), cfg);
+            let wf = if use_branch_b {
+                VoltageWaveform::PiecewiseStep {
+                    v_initial: 0.0,
+                    v_final: 1.1,
+                    t_start_fs: u128::from(DT_MIN_FS),
+                    t_rise_fs: 1,
+                }
+            } else {
+                VoltageWaveform::ColdStartDc { v_nom: 1.1 }
+            };
+            b.add_voltage_source_with_esr(NetId(1), NetId(0), wf, 0.0, 0.0, 0.0);
+            b.add_resistor(NetId(1), NetId(2), 100e9, 0.0, 0.0);
+            b.add_diode_silicon(NetId(2), NetId(0), stiff_diode, 0.0, 0.0);
+            let mut island = b.build();
+
+            if use_branch_b {
+                // Consume Step 0 (t=0..10ps BDF-1 refresh at 0 V) so Step 1 enters TR-BDF2.
+                assert!(island.step().is_ok());
+                island.current_dt_fs = DT_MIN_FS;
+            }
+
+            // Schedule a breakpoint slightly ahead to exercise Tier-2 clamping/pruning.
+            let bp_fs = island.island_time_fs + 30_000;
+            let _ = island.breakpoints.schedule(bp_fs, island.island_time_fs);
+
+            let mut max_gmin_seen = island.active_branch_gmin;
+            let mut saw_recovery_status = false;
+            let mut saw_resumed_tr_bdf2 = false;
+            for _ in 0..30 {
+                let outcome = island.step().expect("Tier-2 should recover stiff diode");
+                max_gmin_seen = max_gmin_seen.max(island.active_branch_gmin);
+                if island.status == IslandStatus::RecoveryDampedOrBdf1 {
+                    saw_recovery_status = true;
+                }
+                if saw_recovery_status
+                    && !outcome.used_bdf1_refresh
+                    && island.status == IslandStatus::RunningNominal
+                    && island.active_branch_gmin == 1e-12
+                {
+                    saw_resumed_tr_bdf2 = true;
+                    break;
+                }
+            }
+            assert!(
+                max_gmin_seen > 1e-12 && max_gmin_seen <= TIER2_GMIN_MAX,
+                "branch_b={use_branch_b}: expected Tier-2 Gmin escalation in (1e-12, 1e-7], saw {max_gmin_seen}"
+            );
+            assert!(saw_recovery_status);
+            assert!(
+                saw_resumed_tr_bdf2,
+                "branch_b={use_branch_b}: expected clean return to nominal TR-BDF2"
+            );
+            assert_eq!(island.active_branch_gmin, 1e-12);
+            assert_eq!(island.tier2_phase, Tier2RecoveryPhase::Inactive);
+            assert_eq!(island.status, IslandStatus::RunningNominal);
+        }
+
+        // Verify Tier-3 fault transition unconditionally restores active_branch_gmin
+        // even when faulting from an elevated Gmin rung (budget exhausted) and syncs junc_v_ref.
+        let cfg_fault = IslandConfig {
+            cshunt_f: 0.0,
+            nominal_branch_gmin: 1e-12,
+            startup_ramp_fs: 0,
+            initial_dt_fs: DT_MIN_FS,
+            max_newton_iters: 1,
+        };
+        let mut b_fault = IslandBuilder::new(2, NetId(0), cfg_fault);
+        b_fault.add_battery_dc_with_esr(NetId(1), NetId(0), 50.0, 0.0, 0.0, 0.0);
+        b_fault.add_resistor(NetId(1), NetId(2), 100e6, 0.0, 0.0);
+        let h_bjt = b_fault.add_bjt_npn(
+            NetId(2),
+            NetId(1),
+            NetId(0),
+            BjtModelParams::preset_2n2222a(),
+            0.0,
+            0.0,
+            0.0,
+        );
+        let mut i_fault = b_fault.build();
+        i_fault.active_branch_gmin = 1e-8;
+        i_fault.tier2_phase = Tier2RecoveryPhase::SteppingDown { ladder_idx: 4 };
+        i_fault.tier2_recovery_steps = MAX_TIER2_RECOVERY_STEPS;
+        assert!(i_fault.step().is_err());
+        assert!(matches!(i_fault.status, IslandStatus::FaultPaused { .. }));
+        assert_eq!(i_fault.active_branch_gmin, 1e-12);
+        assert_eq!(i_fault.tier2_phase, Tier2RecoveryPhase::Inactive);
+        assert_eq!(i_fault.tier2_recovery_steps, 0);
+        let bjt_st = i_fault.bjt_runtime_state(h_bjt.dev_idx).unwrap();
+        let (v1_c, v2_c) = i_fault.bjt_junction_voltages(h_bjt.dev_idx).unwrap();
+        assert_eq!(bjt_st.pnjlim_v_be_ref, v1_c);
+        assert_eq!(bjt_st.pnjlim_v_bc_ref, v2_c);
+    }
+
+    #[test]
+    fn audit_followups_non_finite_pot_alpha_and_led_inom_fault_cleanly() {
+        let cfg = IslandConfig {
+            cshunt_f: 0.0,
+            nominal_branch_gmin: 0.0,
+            startup_ramp_fs: 0,
+            initial_dt_fs: DT_MIN_FS,
+            max_newton_iters: 10,
+        };
+
+        for bad_alpha in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let pot_id = GenEntityId {
+                index: 11,
+                generation: 2,
+            };
+            let mut b = IslandBuilder::new(0, NetId(0), cfg);
+            b.add_battery_dc_with_esr(NetId(1), NetId(0), 5.0, 1.0, 0.0, 0.0);
+            b.add_potentiometer(
+                NetId(1),
+                NetId(2),
+                NetId(0),
+                1_000.0,
+                bad_alpha,
+                0.0,
+                0.0,
+                0.0,
+            );
+            b.tag_last_device(pot_id);
+            let mut island = b.build();
+            assert!(island.step().is_err());
+            assert_eq!(
+                island.status,
+                IslandStatus::FaultPaused {
+                    offending_device: Some(pot_id),
+                    code: FaultCode::NewtonDivergenceAtMinDt,
+                }
+            );
+            assert_eq!(island.active_branch_gmin, 0.0);
+        }
+
+        let led_id = GenEntityId {
+            index: 19,
+            generation: 4,
+        };
+        let mut b_led = IslandBuilder::new(1, NetId(0), cfg);
+        b_led.add_battery_dc_with_esr(NetId(1), NetId(0), 5.0, 1.0, 0.0, 0.0);
+        b_led.add_resistor(NetId(1), NetId(2), 330.0, 0.0, 0.0);
+        b_led.add_led_indicator(
+            NetId(2),
+            NetId(0),
+            DiodeModelParams::led_from_color(crate::semiconductor::LedColor::Red),
+            f64::NAN,
+            0.0,
+            0.0,
+        );
+        b_led.tag_last_device(led_id);
+        let mut i_led = b_led.build();
+        assert!(i_led.step().is_err());
+        assert_eq!(
+            i_led.status,
+            IslandStatus::FaultPaused {
+                offending_device: Some(led_id),
                 code: FaultCode::NewtonDivergenceAtMinDt,
             }
         );

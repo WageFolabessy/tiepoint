@@ -11,11 +11,12 @@ use std::f64::consts::TAU;
 
 use sim_protocol::GenEntityId;
 
-use crate::autodiff::Dual;
+use crate::autodiff::{Dual, Dual2};
 use crate::linear::HybridLinearWorkspace;
 use crate::semiconductor::{
-    DiodeModelParams, T_NOM_K, eval_diode_intrinsic, junction_vcrit, pnjlim_bidirectional,
-    scale_saturation_current, thermal_voltage_vt,
+    BjtModelParams, BjtPolarity, DiodeModelParams, T_NOM_K, eval_bjt_intrinsic,
+    eval_diode_intrinsic, junction_vcrit, pnjlim_bidirectional, scale_saturation_current,
+    thermal_voltage_vt,
 };
 use crate::state::{CapacitorBranchState, InductorBranchState};
 use crate::time::{FemtoClock, raised_cosine};
@@ -214,6 +215,23 @@ pub enum DeviceInstance {
         r_contact_neg: f64,
         cap_slot: usize,
         junc_slot: usize,
+    },
+    Bjt {
+        polarity: BjtPolarity,
+        base: Option<usize>,
+        collector: Option<usize>,
+        emitter: Option<usize>,
+        b_prime: Option<usize>,
+        c_prime: Option<usize>,
+        e_prime: Option<usize>,
+        params: BjtModelParams,
+        r_contact_b: f64,
+        r_contact_c: f64,
+        r_contact_e: f64,
+        cap_slot_be: usize,
+        cap_slot_bc: usize,
+        junc_slot_be: usize,
+        junc_slot_bc: usize,
     },
 }
 
@@ -415,11 +433,10 @@ pub fn potentiometer_ydelta_conductances(
     r_contact_w: f64,
     r_contact_b: f64,
 ) -> (f64, f64, f64) {
-    let alpha_eff = if alpha.is_nan() {
-        0.5
-    } else {
-        alpha.clamp(POT_ALPHA_MIN, POT_ALPHA_MAX)
-    };
+    if !alpha.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let alpha_eff = alpha.clamp(POT_ALPHA_MIN, POT_ALPHA_MAX);
     let r_tot = clamp_min_preserving_non_finite(r_total_ohm, 0.0);
     let r1 = clamp_min_preserving_non_finite(r_tot * alpha_eff, POT_MIN_END_OHM);
     let r2 = clamp_min_preserving_non_finite(r_tot * (1.0 - alpha_eff), POT_MIN_END_OHM);
@@ -603,6 +620,336 @@ fn sync_diode_branch_state(
     }
 }
 
+#[inline]
+fn stamp_bjt_matrix_entry(
+    ws: &mut HybridLinearWorkspace,
+    row: Option<usize>,
+    col: Option<usize>,
+    val: f64,
+) {
+    if let (Some(r), Some(c)) = (row, col) {
+        ws.add_matrix(r, c, val);
+    }
+}
+
+#[inline]
+fn stamp_bjt_terminal_resistance(
+    ws: &mut HybridLinearWorkspace,
+    row_scale: &mut [f64],
+    ctx: &mut StampContext<'_>,
+    ext: Option<usize>,
+    prime: Option<usize>,
+    r_int_ohm: f64,
+    r_contact_ohm: f64,
+) {
+    if prime == ext {
+        return;
+    }
+    let v_ext = node_voltage(ctx.x_hat, ext);
+    let v_prime = node_voltage(ctx.x_hat, prime);
+    let sum = r_int_ohm + r_contact_ohm;
+    let valid = r_int_ohm.is_finite()
+        && r_int_ohm >= 0.0
+        && r_contact_ohm.is_finite()
+        && r_contact_ohm >= 0.0
+        && sum.is_finite();
+    let g = if valid {
+        1.0 / sum.max(MIN_RESISTOR_OHM)
+    } else {
+        record_non_finite(ctx);
+        f64::NAN
+    };
+    stamp_linear_conductance(ws, row_scale, ext, prime, v_ext, v_prime, g);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn stamp_bjt(
+    ws: &mut HybridLinearWorkspace,
+    row_scale: &mut [f64],
+    ctx: &mut StampContext<'_>,
+    polarity: BjtPolarity,
+    base: Option<usize>,
+    collector: Option<usize>,
+    emitter: Option<usize>,
+    b_prime: Option<usize>,
+    c_prime: Option<usize>,
+    e_prime: Option<usize>,
+    params: &BjtModelParams,
+    r_contact_b: f64,
+    r_contact_c: f64,
+    r_contact_e: f64,
+    cap_slot_be: usize,
+    cap_slot_bc: usize,
+    junc_slot_be: usize,
+    junc_slot_bc: usize,
+) {
+    let lead_r_valid = params.rb_ohm.is_finite()
+        && params.rb_ohm >= 0.0
+        && params.rc_ohm.is_finite()
+        && params.rc_ohm >= 0.0
+        && params.re_ohm.is_finite()
+        && params.re_ohm >= 0.0
+        && r_contact_b.is_finite()
+        && r_contact_b >= 0.0
+        && r_contact_c.is_finite()
+        && r_contact_c >= 0.0
+        && r_contact_e.is_finite()
+        && r_contact_e >= 0.0;
+    if !lead_r_valid {
+        record_non_finite(ctx);
+    }
+
+    // Fold lead contact resistances into B/C/E ohmic branches (zero extra contact nodes).
+    stamp_bjt_terminal_resistance(
+        ws,
+        row_scale,
+        ctx,
+        base,
+        b_prime,
+        params.rb_ohm,
+        r_contact_b,
+    );
+    stamp_bjt_terminal_resistance(
+        ws,
+        row_scale,
+        ctx,
+        collector,
+        c_prime,
+        params.rc_ohm,
+        r_contact_c,
+    );
+    stamp_bjt_terminal_resistance(
+        ws,
+        row_scale,
+        ctx,
+        emitter,
+        e_prime,
+        params.re_ohm,
+        r_contact_e,
+    );
+
+    let p = polarity.sign();
+    let v_bp = node_voltage(ctx.x_hat, b_prime);
+    let v_cp = node_voltage(ctx.x_hat, c_prime);
+    let v_ep = node_voltage(ctx.x_hat, e_prime);
+    let v1_hat = p * (v_bp - v_ep);
+    let v2_hat = p * (v_bp - v_cp);
+
+    let v1_ref = ctx.junc_v_ref.get(junc_slot_be).copied().unwrap_or(0.0);
+    let v2_ref = ctx.junc_v_ref.get(junc_slot_bc).copied().unwrap_or(0.0);
+
+    let vt = thermal_voltage_vt(T_NOM_K);
+    let n_f_vt = params.nf * vt;
+    let n_r_vt = params.nr * vt;
+    let is_t = scale_saturation_current(params.is0_a, T_NOM_K, params.nf, params.eg_ev, params.xti);
+    let vcrit_1 = junction_vcrit(n_f_vt, is_t);
+    let vcrit_2 = junction_vcrit(n_r_vt, is_t);
+    let bv_opt = if params.bv_ebo_v.is_finite() {
+        Some(params.bv_ebo_v)
+    } else if params.bv_ebo_v == f64::INFINITY {
+        None
+    } else {
+        Some(f64::NAN)
+    };
+
+    let lim1 = pnjlim_bidirectional(v1_hat, v1_ref, n_f_vt, vcrit_1, bv_opt, 2.0 * vt);
+    let lim2 = pnjlim_bidirectional(v2_hat, v2_ref, n_r_vt, vcrit_2, None, 2.0 * vt);
+
+    if let Some(slot) = ctx.junc_v_ref.get_mut(junc_slot_be) {
+        *slot = lim1.v_lim;
+    }
+    if let Some(slot) = ctx.junc_v_ref.get_mut(junc_slot_bc) {
+        *slot = lim2.v_lim;
+    }
+    if lim1.clamped || lim2.clamped {
+        *ctx.any_pnjlim_clamped = true;
+    }
+    let pair_max_delta = max_preserving_nan(lim1.abs_delta, lim2.abs_delta);
+    *ctx.max_pnjlim_delta = max_preserving_nan(*ctx.max_pnjlim_delta, pair_max_delta);
+    if !lim1.v_lim.is_finite()
+        || !lim2.v_lim.is_finite()
+        || !lim1.abs_delta.is_finite()
+        || !lim2.abs_delta.is_finite()
+    {
+        record_non_finite(ctx);
+    } else if pair_max_delta > *ctx.worst_clamp_delta {
+        *ctx.worst_clamp_delta = pair_max_delta;
+        *ctx.worst_clamp_entity = ctx.current_entity;
+    }
+
+    // Evaluate all static currents and coupled junction charges simultaneously at (v1_lim, v2_lim).
+    let eval = eval_bjt_intrinsic(params, T_NOM_K, lim1.v_lim, lim2.v_lim);
+    let hist_be = ctx.cap_hist.get(cap_slot_be).copied().unwrap_or_default();
+    let s1_be = ctx.cap_stage1.get(cap_slot_be).copied().unwrap_or_default();
+    let (alpha_be, q_ref_be, i_bias_be) = capacitor_stage_params(ctx.stage, hist_be, s1_be);
+    let i_cap_be = (eval.q_be - Dual2::constant(q_ref_be)) * alpha_be + Dual2::constant(i_bias_be);
+
+    let hist_bc = ctx.cap_hist.get(cap_slot_bc).copied().unwrap_or_default();
+    let s1_bc = ctx.cap_stage1.get(cap_slot_bc).copied().unwrap_or_default();
+    let (alpha_bc, q_ref_bc, i_bias_bc) = capacitor_stage_params(ctx.stage, hist_bc, s1_bc);
+    let i_cap_bc = (eval.q_bc - Dual2::constant(q_ref_bc)) * alpha_bc + Dual2::constant(i_bias_bc);
+
+    if let Some(slot) = ctx.cap_out.get_mut(cap_slot_be) {
+        *slot = CapacitorBranchState {
+            q: eval.q_be.val,
+            dv: lim1.v_lim,
+            i_c: i_cap_be.val,
+        };
+    }
+    if let Some(slot) = ctx.cap_out.get_mut(cap_slot_bc) {
+        *slot = CapacitorBranchState {
+            q: eval.q_bc.val,
+            dv: lim2.v_lim,
+            i_c: i_cap_bc.val,
+        };
+    }
+
+    // Polarity-normalized intrinsic dynamic terminal currents leaving (B', C', E').
+    let j_c = eval.i_ct - eval.i_bc - i_cap_bc;
+    let j_b = eval.i_be + eval.i_bv_ebo + eval.i_bc + i_cap_be + i_cap_bc;
+    let j_e = -(j_c + j_b);
+
+    let dv1 = v1_hat - lim1.v_lim;
+    let dv2 = v2_hat - lim2.v_lim;
+    let f_b_eff = p * (j_b.val + j_b.d_v1 * dv1 + j_b.d_v2 * dv2);
+    let f_c_eff = p * (j_c.val + j_c.d_v1 * dv1 + j_c.d_v2 * dv2);
+    let f_e_eff = -(f_b_eff + f_c_eff);
+
+    if !j_b.d_v1.is_finite()
+        || !j_b.d_v2.is_finite()
+        || !j_c.d_v1.is_finite()
+        || !j_c.d_v2.is_finite()
+        || !f_b_eff.is_finite()
+        || !f_c_eff.is_finite()
+        || !f_e_eff.is_finite()
+        || !eval.q_be.val.is_finite()
+        || !eval.q_bc.val.is_finite()
+        || !i_cap_be.val.is_finite()
+        || !i_cap_bc.val.is_finite()
+    {
+        record_non_finite(ctx);
+    }
+
+    // Exact 3x3 node-potential Jacobian (p^2 == +1 for both NPN and PNP).
+    stamp_bjt_matrix_entry(ws, b_prime, b_prime, j_b.d_v1 + j_b.d_v2);
+    stamp_bjt_matrix_entry(ws, b_prime, c_prime, -j_b.d_v2);
+    stamp_bjt_matrix_entry(ws, b_prime, e_prime, -j_b.d_v1);
+
+    stamp_bjt_matrix_entry(ws, c_prime, b_prime, j_c.d_v1 + j_c.d_v2);
+    stamp_bjt_matrix_entry(ws, c_prime, c_prime, -j_c.d_v2);
+    stamp_bjt_matrix_entry(ws, c_prime, e_prime, -j_c.d_v1);
+
+    stamp_bjt_matrix_entry(ws, e_prime, b_prime, j_e.d_v1 + j_e.d_v2);
+    stamp_bjt_matrix_entry(ws, e_prime, c_prime, -j_e.d_v2);
+    stamp_bjt_matrix_entry(ws, e_prime, e_prime, -j_e.d_v1);
+
+    if let Some(r) = b_prime {
+        ws.add_rhs(r, -f_b_eff);
+    }
+    if let Some(r) = c_prime {
+        ws.add_rhs(r, -f_c_eff);
+    }
+    if let Some(r) = e_prime {
+        ws.add_rhs(r, -f_e_eff);
+    }
+
+    // Scale KCL tolerance by currents evaluated at `(v1_lim, v2_lim)`.
+    if let Some(r) = b_prime {
+        if let Some(s) = row_scale.get_mut(r) {
+            *s += eval.i_be.val.abs()
+                + eval.i_bv_ebo.val.abs()
+                + eval.i_bc.val.abs()
+                + i_cap_be.val.abs()
+                + i_cap_bc.val.abs();
+        }
+    }
+    if let Some(r) = c_prime {
+        if let Some(s) = row_scale.get_mut(r) {
+            *s += eval.i_ct.val.abs() + eval.i_bc.val.abs() + i_cap_bc.val.abs();
+        }
+    }
+    if let Some(r) = e_prime {
+        if let Some(s) = row_scale.get_mut(r) {
+            *s += eval.i_ct.val.abs()
+                + eval.i_be.val.abs()
+                + eval.i_bv_ebo.val.abs()
+                + i_cap_be.val.abs();
+        }
+    }
+
+    // Branch-only Gmin across intrinsic BE and BC junctions (zero ground leakage).
+    if ctx.active_branch_gmin > 0.0 {
+        stamp_linear_conductance(
+            ws,
+            row_scale,
+            b_prime,
+            e_prime,
+            v_bp,
+            v_ep,
+            ctx.active_branch_gmin,
+        );
+        stamp_linear_conductance(
+            ws,
+            row_scale,
+            b_prime,
+            c_prime,
+            v_bp,
+            v_cp,
+            ctx.active_branch_gmin,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn sync_bjt_branch_state(
+    stage: IntegrationStage,
+    x_hat: &[f64],
+    polarity: BjtPolarity,
+    b_prime: Option<usize>,
+    c_prime: Option<usize>,
+    e_prime: Option<usize>,
+    params: &BjtModelParams,
+    cap_slot_be: usize,
+    cap_slot_bc: usize,
+    cap_hist: &[CapacitorBranchState],
+    cap_stage1: &[CapacitorBranchState],
+    cap_out: &mut [CapacitorBranchState],
+) {
+    let p = polarity.sign();
+    let v_bp = node_voltage(x_hat, b_prime);
+    let v_cp = node_voltage(x_hat, c_prime);
+    let v_ep = node_voltage(x_hat, e_prime);
+    let v1 = p * (v_bp - v_ep);
+    let v2 = p * (v_bp - v_cp);
+    let eval = eval_bjt_intrinsic(params, T_NOM_K, v1, v2);
+
+    let hist_be = cap_hist.get(cap_slot_be).copied().unwrap_or_default();
+    let s1_be = cap_stage1.get(cap_slot_be).copied().unwrap_or_default();
+    let (alpha_be, q_ref_be, i_bias_be) = capacitor_stage_params(stage, hist_be, s1_be);
+    let i_c_be = alpha_be * (eval.q_be.val - q_ref_be) + i_bias_be;
+    if let Some(slot) = cap_out.get_mut(cap_slot_be) {
+        *slot = CapacitorBranchState {
+            q: eval.q_be.val,
+            dv: v1,
+            i_c: i_c_be,
+        };
+    }
+
+    let hist_bc = cap_hist.get(cap_slot_bc).copied().unwrap_or_default();
+    let s1_bc = cap_stage1.get(cap_slot_bc).copied().unwrap_or_default();
+    let (alpha_bc, q_ref_bc, i_bias_bc) = capacitor_stage_params(stage, hist_bc, s1_bc);
+    let i_c_bc = alpha_bc * (eval.q_bc.val - q_ref_bc) + i_bias_bc;
+    if let Some(slot) = cap_out.get_mut(cap_slot_bc) {
+        *slot = CapacitorBranchState {
+            q: eval.q_bc.val,
+            dv: v2,
+            i_c: i_c_bc,
+        };
+    }
+}
+
 impl DeviceInstance {
     /// Returns `true` if this device is a voltage source with an instantaneous
     /// `PiecewiseStep` edge at exact timestamp `t_fs`.
@@ -658,6 +1005,22 @@ impl DeviceInstance {
                 neg,
                 ..
             } => pos == Some(row) || pos_prime == Some(row) || neg == Some(row),
+            Self::Bjt {
+                base,
+                collector,
+                emitter,
+                b_prime,
+                c_prime,
+                e_prime,
+                ..
+            } => {
+                base == Some(row)
+                    || collector == Some(row)
+                    || emitter == Some(row)
+                    || b_prime == Some(row)
+                    || c_prime == Some(row)
+                    || e_prime == Some(row)
+            }
         }
     }
 
@@ -752,12 +1115,6 @@ impl DeviceInstance {
                 r_contact_pos,
                 r_contact_neg,
                 ..
-            }
-            | Self::LedIndicator {
-                params,
-                r_contact_pos,
-                r_contact_neg,
-                ..
             } => {
                 !params.is0_a.is_finite()
                     || !params.n_ideality.is_finite()
@@ -774,13 +1131,49 @@ impl DeviceInstance {
                     || !r_contact_pos.is_finite()
                     || !r_contact_neg.is_finite()
             }
+            Self::LedIndicator {
+                params,
+                nominal_current_a,
+                r_contact_pos,
+                r_contact_neg,
+                ..
+            } => {
+                !nominal_current_a.is_finite()
+                    || !params.is0_a.is_finite()
+                    || !params.n_ideality.is_finite()
+                    || !params.r_series_ohm.is_finite()
+                    || !params.r_bv_ohm.is_finite()
+                    || !params.cj0_f.is_finite()
+                    || !params.vj_v.is_finite()
+                    || !params.m_grading.is_finite()
+                    || !params.fc_coeff.is_finite()
+                    || !params.tt_s.is_finite()
+                    || !params.eg_ev.is_finite()
+                    || !params.xti.is_finite()
+                    || params.bv_v.is_some_and(|bv| !bv.is_finite())
+                    || !r_contact_pos.is_finite()
+                    || !r_contact_neg.is_finite()
+            }
+            Self::Bjt {
+                params,
+                r_contact_b,
+                r_contact_c,
+                r_contact_e,
+                ..
+            } => {
+                params.has_invalid_non_finite()
+                    || !r_contact_b.is_finite()
+                    || !r_contact_c.is_finite()
+                    || !r_contact_e.is_finite()
+            }
         }
     }
 
-    /// Initializes the device's `pnjlim` reference voltage slot from `x`.
+    /// Initializes the device's `pnjlim` reference voltage slot(s) from `x`
+    /// in polarity-normalized junction space.
     #[inline]
     pub fn seed_junction_refs(&self, x: &[f64], junc_v_ref: &mut [f64]) {
-        let (pos_prime, neg, junc_slot) = match *self {
+        match *self {
             Self::DiodeSilicon {
                 pos_prime,
                 neg,
@@ -798,15 +1191,36 @@ impl DeviceInstance {
                 neg,
                 junc_slot,
                 ..
-            } => (pos_prime, neg, junc_slot),
+            } => {
+                if let Some(slot) = junc_v_ref.get_mut(junc_slot) {
+                    *slot = node_voltage(x, pos_prime) - node_voltage(x, neg);
+                }
+            }
+            Self::Bjt {
+                polarity,
+                b_prime,
+                c_prime,
+                e_prime,
+                junc_slot_be,
+                junc_slot_bc,
+                ..
+            } => {
+                let p = polarity.sign();
+                let v_bp = node_voltage(x, b_prime);
+                let v_cp = node_voltage(x, c_prime);
+                let v_ep = node_voltage(x, e_prime);
+                if let Some(slot) = junc_v_ref.get_mut(junc_slot_be) {
+                    *slot = p * (v_bp - v_ep);
+                }
+                if let Some(slot) = junc_v_ref.get_mut(junc_slot_bc) {
+                    *slot = p * (v_bp - v_cp);
+                }
+            }
             Self::ResistorCarbon { .. }
             | Self::Potentiometer3Pin { .. }
             | Self::CapacitorCeramic { .. }
             | Self::InductorAxial { .. }
-            | Self::BatteryDcWithEsr { .. } => return,
-        };
-        if let Some(slot) = junc_v_ref.get_mut(junc_slot) {
-            *slot = node_voltage(x, pos_prime) - node_voltage(x, neg);
+            | Self::BatteryDcWithEsr { .. } => {}
         }
     }
 
@@ -1072,17 +1486,6 @@ impl DeviceInstance {
                 r_contact_neg,
                 cap_slot,
                 junc_slot,
-            }
-            | Self::LedIndicator {
-                pos,
-                pos_prime,
-                neg,
-                ref params,
-                r_contact_pos,
-                r_contact_neg,
-                cap_slot,
-                junc_slot,
-                ..
             } => {
                 stamp_diode_junction(
                     ws,
@@ -1096,6 +1499,72 @@ impl DeviceInstance {
                     r_contact_neg,
                     cap_slot,
                     junc_slot,
+                );
+            }
+            Self::LedIndicator {
+                pos,
+                pos_prime,
+                neg,
+                ref params,
+                nominal_current_a,
+                r_contact_pos,
+                r_contact_neg,
+                cap_slot,
+                junc_slot,
+            } => {
+                if !nominal_current_a.is_finite() || nominal_current_a <= 0.0 {
+                    record_non_finite(ctx);
+                }
+                stamp_diode_junction(
+                    ws,
+                    row_scale,
+                    ctx,
+                    pos,
+                    pos_prime,
+                    neg,
+                    params,
+                    r_contact_pos,
+                    r_contact_neg,
+                    cap_slot,
+                    junc_slot,
+                );
+            }
+            Self::Bjt {
+                polarity,
+                base,
+                collector,
+                emitter,
+                b_prime,
+                c_prime,
+                e_prime,
+                ref params,
+                r_contact_b,
+                r_contact_c,
+                r_contact_e,
+                cap_slot_be,
+                cap_slot_bc,
+                junc_slot_be,
+                junc_slot_bc,
+            } => {
+                stamp_bjt(
+                    ws,
+                    row_scale,
+                    ctx,
+                    polarity,
+                    base,
+                    collector,
+                    emitter,
+                    b_prime,
+                    c_prime,
+                    e_prime,
+                    params,
+                    r_contact_b,
+                    r_contact_c,
+                    r_contact_e,
+                    cap_slot_be,
+                    cap_slot_bc,
+                    junc_slot_be,
+                    junc_slot_bc,
                 );
             }
         }
@@ -1176,6 +1645,31 @@ impl DeviceInstance {
                     stage, x_hat, pos_prime, neg, params, cap_slot, cap_hist, cap_stage1, cap_out,
                 );
             }
+            Self::Bjt {
+                polarity,
+                b_prime,
+                c_prime,
+                e_prime,
+                ref params,
+                cap_slot_be,
+                cap_slot_bc,
+                ..
+            } => {
+                sync_bjt_branch_state(
+                    stage,
+                    x_hat,
+                    polarity,
+                    b_prime,
+                    c_prime,
+                    e_prime,
+                    params,
+                    cap_slot_be,
+                    cap_slot_bc,
+                    cap_hist,
+                    cap_stage1,
+                    cap_out,
+                );
+            }
             Self::ResistorCarbon { .. }
             | Self::Potentiometer3Pin { .. }
             | Self::BatteryDcWithEsr { .. } => {}
@@ -1199,10 +1693,17 @@ mod tests {
         assert!((g_bw_1 - 20.0).abs() <= 1e-12);
         assert!((g_aw_1 - 1.0 / (100.0 * (1.0 - 1e-4))).abs() <= 1e-12);
 
-        let (g_aw_nan, g_bw_nan, _) =
+        let (g_aw_nan, g_bw_nan, g_ab_nan) =
             potentiometer_ydelta_conductances(100.0, f64::NAN, 0.0, 0.0, 0.0);
-        assert!((g_aw_nan - 1.0 / 50.0).abs() <= 1e-12);
-        assert!((g_bw_nan - 1.0 / 50.0).abs() <= 1e-12);
+        assert!(g_aw_nan.is_nan() && g_bw_nan.is_nan() && g_ab_nan.is_nan());
+
+        let (g_aw_pinf, g_bw_pinf, g_ab_pinf) =
+            potentiometer_ydelta_conductances(100.0, f64::INFINITY, 0.0, 0.0, 0.0);
+        assert!(g_aw_pinf.is_nan() && g_bw_pinf.is_nan() && g_ab_pinf.is_nan());
+
+        let (g_aw_ninf, g_bw_ninf, g_ab_ninf) =
+            potentiometer_ydelta_conductances(100.0, f64::NEG_INFINITY, 0.0, 0.0, 0.0);
+        assert!(g_aw_ninf.is_nan() && g_bw_ninf.is_nan() && g_ab_ninf.is_nan());
     }
 
     #[test]
