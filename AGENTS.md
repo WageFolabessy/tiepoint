@@ -19,12 +19,13 @@ Do NOT load all docs at once (they exceed 100 KB). Read only the targeted sectio
    - `host-app`: window, `BlueprintState`, spatial-to-netlist compiler, `wgpu` 2D SDF renderer, CPU hit-testing, `egui`/`egui_tiles`, HTTP client, worker lifecycle.
 2. **Pure Rust Runtime**: Zero third-party C/C++/Fortran solver or TLS libs (no OpenBLAS, C LAPACK, `libngspice.so`, `openssl-sys`, `native-tls`, or `cc-rs` native builds). HTTP uses pure-Rust TLS (e.g., `ureq` + `rustls`, `default-features = false`). `ngspice` is allowed only as an offline CLI test oracle inside `cargo test`.
 3. **Zero Blocking Locks Across Host-Core**: Never use `Mutex`, `RwLock`, `Condvar`, or heap-allocating `mpsc` between Host and Core. Use the 5 lock-free channels (`rtrb`, `#[repr(C, align(64))]` `AtomicU64` slots verified by `const assert!`, triple buffer, heap-boxed `LocalCompactionRing`). Always validate `GenEntityId` and drop packets where `epoch < current_host_epoch`.
-4. **Zero Heap Allocation in Hot Loops**: No allocations in `core-mna` timestep loops (`N <= 24`: static pre-allocated arrays; `N >= 25`: sequential `faer` `Par::Seq` over pre-allocated `dyn_stack::MemBuffer`). In `host-app`, reuse pre-allocated GPU buffers via `Queue::write_buffer`.
+4. **Zero Heap Allocation in Hot Loops**: No allocations in `core-mna` timestep loops (`N <= 24`: static pre-allocated arrays; `N >= 25`: sequential `faer` `Par::Seq` over pre-allocated `dyn_stack::MemBuffer` with `PartialPivLuParams::recursion_threshold = usize::MAX` to avoid `gemm::gemm`'s per-call heap allocations in `gemm-common 0.18.2`, and warm up `faer` with `Acquire`/`Release` ordering only after warmup returns). Verify with single-test `GlobalAlloc` integration binaries using static atomics only (never `thread_local!`), an RAII `Drop` guard that disables counting before assertions, and dimensions `N >= 96` to catch threshold-gated paths. In `host-app`, reuse pre-allocated GPU buffers via `Queue::write_buffer`.
 5. **Physics & Numerical Purity**:
    - `u128` femtosecond master clock (`f64` only for local `dt` and offsets).
    - Gauge-invariant branch states `(Q_C, dV_C, I_C)` and `(Phi_L, I_L, V_L)`; charge/flux-conserving `TR-BDF2` (never `C(V) * dV/dt`).
    - Stack `Dual` (16 B) / `Dual2` (24 B) with analytic `softplus`; standard SPICE `DEVpnjlim` for `V_ref <= 0`; simultaneous current+charge evaluation at `V_lim` with first-order Taylor tangent projection (`lambda = 1.0` whenever clamped; reject convergence while `|V_hat - V_lim| > vntol`).
    - Place `Gmin` across two-terminal device/junction branches (not every node to 0 V). Attach `C_adj` only intra-island after Union-Find. Cold-Start (`Q = 0`, `Phi = 0`) without static `.op`.
+   - After `faer::linalg::lu::partial_pivoting::factor::lu_in_place` (which does not error on zero pivots), check `U`'s diagonal in ascending `k` order against `SINGULAR_PIVOT_EPS` (`1e-30`) so `1e-12 S` (`G_float`/`Gmin`) passes and singular matrices report parity faults with `StaticDense`.
 6. **`wgpu` & SDF Parity**:
    - Render board/components/wires via `wgpu` 2D SDF; reserve `egui`/`egui_tiles` for panels/inspectors/instruments.
    - GPU `#[repr(C)]` structs derive `bytemuck::Pod, bytemuck::Zeroable`, use explicit `_pad` fields, and pass `const assert!(size_of::<T>() % 16 == 0)`.
@@ -37,7 +38,7 @@ Do NOT load all docs at once (they exceed 100 KB). Read only the targeted sectio
 
 ## Verification Commands
 
-Run these (or invoke `@rust-verifier` / `/verify`) before completing changes:
+Run each of these as a separate single shell command without `&&` chaining (or invoke `@rust-verifier` / `/verify`) before completing changes:
 
 - `cargo fmt --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
