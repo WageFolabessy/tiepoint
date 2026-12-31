@@ -153,7 +153,17 @@ fn build_static_rlc_pot_diode_island() -> (MnaIsland, usize, usize, usize, usize
     )
 }
 
-fn build_faer_ladder_island_dim_ge_96() -> (MnaIsland, usize, usize, usize, usize) {
+fn build_faer_ladder_island_dim_ge_96() -> (
+    MnaIsland,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+) {
     // 98+ external nodes + internal device nodes + 2 aux rows (dim >= 96).
     let cfg = IslandConfig::default();
     let mut b = IslandBuilder::new(1, NetId(0), cfg);
@@ -226,6 +236,25 @@ fn build_faer_ladder_island_dim_ge_96() -> (MnaIsland, usize, usize, usize, usiz
     pnp_collapsed.rc_ohm = 0.0;
     pnp_collapsed.re_ohm = 0.0;
     let pnp_handle = b.add_bjt_pnp(NetId(60), NetId(65), n_src, pnp_collapsed, 0.0, 0.0, 0.0);
+    // Stage 2.2 device kinds on the faer backend (dim headroom is ample).
+    let motor_idx = b.add_dc_motor(
+        n_src,
+        NetId(0),
+        2.0,
+        5e-3,
+        1e-9,
+        0.05,
+        0.05,
+        1e-5,
+        1e-3,
+        12.0,
+        0.08,
+        0.08,
+    );
+    let bench_idx = b.add_bench_supply(n_src, NetId(0), 5.0, 1.0, 0.1, 0.08, 0.08);
+    b.add_capacitor_electrolytic(NetId(20), NetId(0), 100e-6, 25.0, 0.1, 0.08, 0.08);
+    let spst_idx = b.add_switch_tactile_spst(n_src, NetId(97), true, 0.05, 0.08, 0.08);
+    let spdt_idx = b.add_switch_spdt(n_src, NetId(98), NetId(97), true, 0.05, 0.08, 0.08, 0.08);
     let island = b.build();
     assert!(island.linear_workspace.dim() >= 96);
     (
@@ -234,6 +263,10 @@ fn build_faer_ladder_island_dim_ge_96() -> (MnaIsland, usize, usize, usize, usiz
         led_handle.dev_idx,
         npn_handle.dev_idx,
         pnp_handle.dev_idx,
+        motor_idx,
+        bench_idx,
+        spst_idx,
+        spdt_idx,
     )
 }
 
@@ -241,8 +274,20 @@ fn build_faer_ladder_island_dim_ge_96() -> (MnaIsland, usize, usize, usize, usiz
 fn zero_heap_allocations_in_transient_hot_loop() {
     let (mut static_island, pot_idx, led_idx, npn_idx, pnp_idx) =
         build_static_rlc_pot_diode_island();
-    let (mut faer_island, faer_pot_idx, faer_led_idx, faer_npn_idx, faer_pnp_idx) =
-        build_faer_ladder_island_dim_ge_96();
+    let (
+        mut faer_island,
+        faer_pot_idx,
+        faer_led_idx,
+        faer_npn_idx,
+        faer_pnp_idx,
+        faer_motor_idx,
+        faer_bench_idx,
+        faer_spst_idx,
+        faer_spdt_idx,
+    ) = build_faer_ladder_island_dim_ge_96();
+
+    assert!(static_island.linear_workspace.dim() <= 24);
+    assert!(faer_island.linear_workspace.dim() >= 96);
 
     let mut checksum = 0.0_f64;
     let mut all_ok = true;
@@ -278,6 +323,10 @@ fn zero_heap_allocations_in_transient_hot_loop() {
     for step in 0..50usize {
         if step == 25 {
             faer_island.set_potentiometer_wiper(faer_pot_idx, 0.25);
+            faer_island.set_bench_supply_voltage(faer_bench_idx, 4.5);
+            faer_island.set_bench_supply_current_limit(faer_bench_idx, 0.5);
+            faer_island.set_switch_spst_closed(faer_spst_idx, false);
+            faer_island.set_switch_spdt_throw(faer_spdt_idx, 1);
             faer_island.trigger_bdf1_refresh();
         }
         match faer_island.step() {
@@ -294,6 +343,9 @@ fn zero_heap_allocations_in_transient_hot_loop() {
                 }
                 if let Some(st) = faer_island.bjt_runtime_state(faer_pnp_idx) {
                     checksum += black_box(st.junc_be.q + st.junc_bc.q);
+                }
+                if let Some(st) = faer_island.dc_motor_runtime_state(faer_motor_idx) {
+                    checksum += black_box(st.omega_rad_s + st.l_mech + st.net_torque_nm);
                 }
             }
             Err(_) => {

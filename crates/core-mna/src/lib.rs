@@ -23,7 +23,8 @@ pub use breakpoints::{BreakpointError, BreakpointQueue};
 pub use devices::{
     DeviceInstance, IntegrationStage, MIN_RESISTOR_OHM, POT_ALPHA_MAX, POT_ALPHA_MIN,
     POT_MIN_END_OHM, StampContext, VoltageWaveform, eval_capacitor_branch, eval_inductor_branch,
-    potentiometer_ydelta_conductances, stamp_linear_conductance,
+    potentiometer_ydelta_conductances, stamp_linear_conductance, switch_spdt_leg_conductances,
+    switch_spst_conductance,
 };
 pub use island::{
     BatteryHandle, BjtHandle, DiodeHandle, InductorHandle, IslandBuilder, IslandConfig,
@@ -39,11 +40,12 @@ pub use semiconductor::{
     scale_saturation_current, thermal_voltage_vt,
 };
 pub use sim_protocol as protocol;
-pub use state::{BjtRuntimeState, CapacitorBranchState, InductorBranchState};
+pub use state::{BjtRuntimeState, CapacitorBranchState, DcMotorRuntimeState, InductorBranchState};
 pub use time::{
     ABSTOL_I, ABSTOL_RATE_LMECH, ABSTOL_RATE_PHI, ABSTOL_RATE_Q, CHGTOL,
-    DEFAULT_BDF1_REFRESH_DT_FS, DEFAULT_CSHUNT_F, DEFAULT_STARTUP_RAMP_FS, DT_MAX_FS, DT_MIN_FS,
-    FLOAT_PIN_GMIN, FS_PER_SEC, FemtoClock, NOMINAL_BRANCH_GMIN, RELTOL, TR_BDF2_C_GAMMA,
-    TR_BDF2_C0, TR_BDF2_C1, TR_BDF2_GAMMA, TR_BDF2_JACOBIAN_SCALE, VNTOL, dt_fs_to_sec,
-    dt_sec_to_fs_clamped, raised_cosine,
+    DEFAULT_BDF1_REFRESH_DT_FS, DEFAULT_CSHUNT_F, DEFAULT_STARTUP_RAMP_FS, DEFAULT_SWITCH_RAMP_FS,
+    DT_MAX_FS, DT_MIN_FS, FLOAT_PIN_GMIN, FS_PER_SEC, FemtoClock, NOMINAL_BRANCH_GMIN,
+    OMEGA_ABSTOL, QUAD_W_GAMMA, QUAD_W0, QUAD_W1, RELTOL, TR_BDF2_C_GAMMA, TR_BDF2_C0, TR_BDF2_C1,
+    TR_BDF2_GAMMA, TR_BDF2_JACOBIAN_SCALE, VNTOL, dt_fs_to_sec, dt_sec_to_fs_clamped,
+    raised_cosine,
 };

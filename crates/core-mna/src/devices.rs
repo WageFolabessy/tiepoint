@@ -18,11 +18,28 @@ use crate::semiconductor::{
     eval_diode_intrinsic, junction_vcrit, pnjlim_bidirectional, scale_saturation_current,
     thermal_voltage_vt,
 };
-use crate::state::{CapacitorBranchState, InductorBranchState};
+use crate::state::{CapacitorBranchState, DcMotorRuntimeState, InductorBranchState};
 use crate::time::{FemtoClock, raised_cosine};
 
 /// Lower floor for folded resistor resistance (Ohm) to keep conductance finite.
 pub const MIN_RESISTOR_OHM: f64 = 1e-6;
+
+/// Brushed-motor brush/commutator arc resistance (Ohm), folded with the
+/// terminal contact resistances into the arcing clamp.
+pub const MOTOR_ARC_RESISTANCE_OHM: f64 = 0.5;
+
+/// Smoothing scale (V) for the branch-free `C^infty` softplus arcing clamp.
+/// Any positive value keeps `i_arc(0) == 0.0` bit-exact by symmetry.
+pub const MOTOR_ARC_SMOOTH_V: f64 = 0.1;
+
+/// Reverse-leakage saturation current for electrolytic capacitors at `T_nom` (A).
+pub const ELECTROLYTIC_REV_IS_A: f64 = 1e-14;
+
+/// Current-limit knee fraction for the bench supply CV/CC droop (`I_knee = 0.02 * I_limit`).
+pub const BENCH_CC_KNEE_FRACTION: f64 = 0.02;
+
+/// Droop resistance above the current limit for the bench supply (Ohm).
+pub const BENCH_CC_RESISTANCE_OHM: f64 = 1e3;
 
 /// Lower clamp for normalized potentiometer wiper position.
 pub const POT_ALPHA_MIN: f64 = 1e-4;
@@ -233,6 +250,72 @@ pub enum DeviceInstance {
         junc_slot_be: usize,
         junc_slot_bc: usize,
     },
+    DcMotorBrushed {
+        pos: Option<usize>,
+        neg: Option<usize>,
+        ind_aux_idx: usize,
+        omega_aux_idx: usize,
+        inductance_h: f64,
+        r_arm_ohm: f64,
+        parasitic_cap_f: f64,
+        k_t: f64,
+        k_e: f64,
+        j_rotor: f64,
+        b_visc: f64,
+        v_arc_v: f64,
+        r_contact_pos: f64,
+        r_contact_neg: f64,
+        ind_slot: usize,
+        cap_slot: usize,
+        motor_slot: usize,
+    },
+    BenchSupplyVariableDc {
+        pos: Option<usize>,
+        neg: Option<usize>,
+        aux_idx: usize,
+        v_set_v: f64,
+        i_limit_a: f64,
+        r_series_ohm: f64,
+        r_contact_pos: f64,
+        r_contact_neg: f64,
+    },
+    CapacitorElectrolytic {
+        pos: Option<usize>,
+        pos_prime: Option<usize>,
+        neg: Option<usize>,
+        capacitance_f: f64,
+        rated_voltage_v: f64,
+        r_esr_ohm: f64,
+        r_contact_pos: f64,
+        r_contact_neg: f64,
+        cap_slot: usize,
+        junc_slot: usize,
+    },
+    SwitchTactileSpst {
+        pos: Option<usize>,
+        neg: Option<usize>,
+        closed: bool,
+        r_on_ohm: f64,
+        r_contact_pos: f64,
+        r_contact_neg: f64,
+        ramp_start_fs: u128,
+        ramp_end_fs: u128,
+        g_start: f64,
+    },
+    SwitchSpdt {
+        common: Option<usize>,
+        a: Option<usize>,
+        b: Option<usize>,
+        throw_a: bool,
+        r_on_ohm: f64,
+        r_contact_com: f64,
+        r_contact_a: f64,
+        r_contact_b: f64,
+        ramp_start_fs: u128,
+        ramp_end_fs: u128,
+        g_a_start: f64,
+        g_b_start: f64,
+    },
 }
 
 /// Borrowed per-iteration evaluation context passed into device stamping.
@@ -258,6 +341,9 @@ pub struct StampContext<'a> {
     pub ind_hist: &'a [InductorBranchState],
     pub ind_stage1: &'a [InductorBranchState],
     pub ind_out: &'a mut [InductorBranchState],
+    pub motor_hist: &'a [DcMotorRuntimeState],
+    pub motor_stage1: &'a [DcMotorRuntimeState],
+    pub motor_out: &'a mut [DcMotorRuntimeState],
 }
 
 /// Reads a node voltage from `x_hat`, returning `0.0` for local ground (`None`).
@@ -328,6 +414,28 @@ fn inductor_stage_params(
             c0_over_dt,
         } => (alpha_int, stage1.phi, -c0_over_dt * (stage1.phi - hist.phi)),
         IntegrationStage::Bdf1 { alpha_bdf1 } => (alpha_bdf1, hist.phi, 0.0),
+    }
+}
+
+#[inline]
+fn mechanical_stage_params(
+    stage: IntegrationStage,
+    hist: DcMotorRuntimeState,
+    stage1: DcMotorRuntimeState,
+) -> (f64, f64, f64) {
+    match stage {
+        IntegrationStage::TrBdf2Stage1 { alpha_int } => {
+            (alpha_int, hist.l_mech, -hist.net_torque_nm)
+        }
+        IntegrationStage::TrBdf2Stage2 {
+            alpha_int,
+            c0_over_dt,
+        } => (
+            alpha_int,
+            stage1.l_mech,
+            -c0_over_dt * (stage1.l_mech - hist.l_mech),
+        ),
+        IntegrationStage::Bdf1 { alpha_bdf1 } => (alpha_bdf1, hist.l_mech, 0.0),
     }
 }
 
@@ -448,6 +556,520 @@ pub fn potentiometer_ydelta_conductances(
     } else {
         let denom = 1.0 + r_cw * (g_a + g_b);
         (g_a / denom, g_b / denom, (g_a * g_b * r_cw) / denom)
+    }
+}
+
+#[inline]
+fn switch_ramp_progress(
+    ramp_start_fs: u128,
+    ramp_end_fs: u128,
+    t_base_fs: u128,
+    substep_offset_fs: f64,
+) -> Option<f64> {
+    if ramp_end_fs <= ramp_start_fs {
+        return None;
+    }
+    Some(raised_cosine(
+        t_base_fs,
+        substep_offset_fs,
+        ramp_start_fs,
+        (ramp_end_fs - ramp_start_fs) as u64,
+    ))
+}
+
+#[inline]
+fn switch_closed_conductance(r_on_ohm: f64, r_contact: f64) -> f64 {
+    if !r_on_ohm.is_finite() || !r_contact.is_finite() {
+        return f64::NAN;
+    }
+    let r_tot = clamp_min_preserving_non_finite(r_on_ohm + r_contact, MIN_RESISTOR_OHM);
+    1.0 / r_tot
+}
+
+/// SPST conductance at `t_base_fs + substep_offset_fs`, interpolating from
+/// `g_start` over the micro-ramp when one is active, else the steady target.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn switch_spst_conductance(
+    closed: bool,
+    r_on_ohm: f64,
+    r_contact_pos: f64,
+    r_contact_neg: f64,
+    ramp_start_fs: u128,
+    ramp_end_fs: u128,
+    g_start: f64,
+    t_base_fs: u128,
+    substep_offset_fs: f64,
+    active_branch_gmin: f64,
+) -> f64 {
+    let target = if closed {
+        if !r_contact_pos.is_finite() || !r_contact_neg.is_finite() {
+            f64::NAN
+        } else {
+            switch_closed_conductance(r_on_ohm, r_contact_pos + r_contact_neg)
+        }
+    } else {
+        active_branch_gmin
+    };
+    match switch_ramp_progress(ramp_start_fs, ramp_end_fs, t_base_fs, substep_offset_fs) {
+        Some(progress) => g_start + (target - g_start) * progress,
+        None => target,
+    }
+}
+
+/// Pre-Y-Delta SPDT leg conductances `(g_a, g_b)` at the given time, before
+/// folding the common contact resistance. The selected throw is the closed
+/// leg; the other leg targets `active_branch_gmin`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn switch_spdt_leg_conductances(
+    throw_a: bool,
+    r_on_ohm: f64,
+    r_contact_a: f64,
+    r_contact_b: f64,
+    ramp_start_fs: u128,
+    ramp_end_fs: u128,
+    g_a_start: f64,
+    g_b_start: f64,
+    t_base_fs: u128,
+    substep_offset_fs: f64,
+    active_branch_gmin: f64,
+) -> (f64, f64) {
+    let target_a = if throw_a {
+        switch_closed_conductance(r_on_ohm, r_contact_a)
+    } else {
+        active_branch_gmin
+    };
+    let target_b = if throw_a {
+        active_branch_gmin
+    } else {
+        switch_closed_conductance(r_on_ohm, r_contact_b)
+    };
+    match switch_ramp_progress(ramp_start_fs, ramp_end_fs, t_base_fs, substep_offset_fs) {
+        Some(progress) => (
+            g_a_start + (target_a - g_a_start) * progress,
+            g_b_start + (target_b - g_b_start) * progress,
+        ),
+        None => (target_a, target_b),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn stamp_dc_motor(
+    ws: &mut HybridLinearWorkspace,
+    row_scale: &mut [f64],
+    ctx: &mut StampContext<'_>,
+    pos: Option<usize>,
+    neg: Option<usize>,
+    ind_aux_idx: usize,
+    omega_aux_idx: usize,
+    inductance_h: f64,
+    r_arm_ohm: f64,
+    parasitic_cap_f: f64,
+    k_t: f64,
+    k_e: f64,
+    j_rotor: f64,
+    b_visc: f64,
+    v_arc_v: f64,
+    r_contact_pos: f64,
+    r_contact_neg: f64,
+    ind_slot: usize,
+    cap_slot: usize,
+    motor_slot: usize,
+) {
+    let v_pos = node_voltage(ctx.x_hat, pos);
+    let v_neg = node_voltage(ctx.x_hat, neg);
+    let i_aux = ctx.x_hat.get(ind_aux_idx).copied().unwrap_or(0.0);
+    let omega = ctx.x_hat.get(omega_aux_idx).copied().unwrap_or(0.0);
+    let params_finite = inductance_h.is_finite()
+        && r_arm_ohm.is_finite()
+        && parasitic_cap_f.is_finite()
+        && k_t.is_finite()
+        && k_e.is_finite()
+        && j_rotor.is_finite()
+        && b_visc.is_finite()
+        && v_arc_v.is_finite()
+        && r_contact_pos.is_finite()
+        && r_contact_neg.is_finite();
+    if !params_finite
+        || inductance_h <= 0.0
+        || r_arm_ohm < 0.0
+        || parasitic_cap_f < 0.0
+        || k_t < 0.0
+        || k_e < 0.0
+        || j_rotor <= 0.0
+        || b_visc < 0.0
+        || v_arc_v < 0.0
+        || r_contact_pos < 0.0
+        || r_contact_neg < 0.0
+    {
+        record_non_finite(ctx);
+    }
+    let r_contact_sum = clamp_min_preserving_non_finite(r_contact_pos, 0.0)
+        + clamp_min_preserving_non_finite(r_contact_neg, 0.0);
+    let r_arm_tot = clamp_min_preserving_non_finite(r_arm_ohm, 0.0) + r_contact_sum;
+
+    let ind_hist = ctx.ind_hist.get(ind_slot).copied().unwrap_or_default();
+    let ind_stage1 = ctx.ind_stage1.get(ind_slot).copied().unwrap_or_default();
+    let (r_l_eq, ind_next) =
+        eval_inductor_branch(ctx.stage, inductance_h, i_aux, ind_hist, ind_stage1);
+    let cap_hist = ctx.cap_hist.get(cap_slot).copied().unwrap_or_default();
+    let cap_stage1 = ctx.cap_stage1.get(cap_slot).copied().unwrap_or_default();
+    let (g_cap_eq, cap_next) = eval_capacitor_branch(
+        ctx.stage,
+        clamp_min_preserving_non_finite(parasitic_cap_f, 0.0),
+        r_contact_sum,
+        v_pos - v_neg,
+        cap_hist,
+        cap_stage1,
+    );
+    let motor_hist = ctx.motor_hist.get(motor_slot).copied().unwrap_or_default();
+    let motor_stage1 = ctx
+        .motor_stage1
+        .get(motor_slot)
+        .copied()
+        .unwrap_or_default();
+    let (alpha_mech, l_ref, rate_bias) =
+        mechanical_stage_params(ctx.stage, motor_hist, motor_stage1);
+    let rate_mech = alpha_mech * (j_rotor * omega - l_ref) + rate_bias;
+    let tau_net = k_t * i_aux - b_visc * omega;
+
+    if !r_arm_tot.is_finite()
+        || !r_l_eq.is_finite()
+        || !ind_next.phi.is_finite()
+        || !ind_next.v_l.is_finite()
+        || !g_cap_eq.is_finite()
+        || !cap_next.q.is_finite()
+        || !cap_next.i_c.is_finite()
+        || !rate_mech.is_finite()
+        || !tau_net.is_finite()
+    {
+        record_non_finite(ctx);
+    }
+
+    if let Some(slot) = ctx.ind_out.get_mut(ind_slot) {
+        *slot = ind_next;
+    }
+    if let Some(slot) = ctx.cap_out.get_mut(cap_slot) {
+        *slot = cap_next;
+    }
+    if let Some(slot) = ctx.motor_out.get_mut(motor_slot) {
+        *slot = DcMotorRuntimeState {
+            winding_inductor: ind_next,
+            parasitic_cap: cap_next,
+            omega_rad_s: omega,
+            l_mech: j_rotor * omega,
+            net_torque_nm: tau_net,
+            rotor_angle_rad: motor_hist.rotor_angle_rad,
+        };
+    }
+
+    // Parasitic capacitance across (pos, neg).
+    ws.stamp_conductance(pos, neg, g_cap_eq);
+    ws.stamp_current(pos, neg, cap_next.i_c);
+    let abs_ic = cap_next.i_c.abs();
+    if let Some(p) = pos {
+        if let Some(s) = row_scale.get_mut(p) {
+            *s += abs_ic;
+        }
+    }
+    if let Some(n) = neg {
+        if let Some(s) = row_scale.get_mut(n) {
+            *s += abs_ic;
+        }
+    }
+
+    // Branch-free C^infty arcing clamp in parallel across (pos, neg).
+    let r_arc_tot = MOTOR_ARC_RESISTANCE_OHM + r_contact_sum;
+    let v_d = Dual::variable(v_pos - v_neg);
+    let sp_pos = ((v_d - v_arc_v) / MOTOR_ARC_SMOOTH_V).softplus();
+    let sp_neg = ((-(v_d + v_arc_v)) / MOTOR_ARC_SMOOTH_V).softplus();
+    let i_arc = (sp_pos - sp_neg) * (MOTOR_ARC_SMOOTH_V / r_arc_tot);
+    if !i_arc.val.is_finite() || !i_arc.d_v.is_finite() {
+        record_non_finite(ctx);
+    }
+    ws.stamp_conductance(pos, neg, i_arc.d_v);
+    ws.stamp_current(pos, neg, i_arc.val);
+    let abs_arc = i_arc.val.abs();
+    if let Some(p) = pos {
+        if let Some(s) = row_scale.get_mut(p) {
+            *s += abs_arc;
+        }
+    }
+    if let Some(n) = neg {
+        if let Some(s) = row_scale.get_mut(n) {
+            *s += abs_arc;
+        }
+    }
+
+    // Winding KCL coupling for auxiliary current flowing from pos to neg.
+    ws.stamp_current(pos, neg, i_aux);
+    let abs_i = i_aux.abs();
+    if let Some(p) = pos {
+        ws.add_matrix(p, ind_aux_idx, 1.0);
+        ws.add_matrix(ind_aux_idx, p, 1.0);
+        if let Some(s) = row_scale.get_mut(p) {
+            *s += abs_i;
+        }
+    }
+    if let Some(n) = neg {
+        ws.add_matrix(n, ind_aux_idx, -1.0);
+        ws.add_matrix(ind_aux_idx, n, -1.0);
+        if let Some(s) = row_scale.get_mut(n) {
+            *s += abs_i;
+        }
+    }
+    let f_ind = (v_pos - v_neg) - r_arm_tot * i_aux - ind_next.v_l - k_e * omega;
+    ws.add_matrix(ind_aux_idx, ind_aux_idx, -(r_arm_tot + r_l_eq));
+    ws.add_matrix(ind_aux_idx, omega_aux_idx, -k_e);
+    ws.add_rhs(ind_aux_idx, -f_ind);
+    if let Some(s) = row_scale.get_mut(ind_aux_idx) {
+        *s += v_pos.abs()
+            + v_neg.abs()
+            + (r_arm_tot * i_aux).abs()
+            + ind_next.v_l.abs()
+            + (k_e * omega).abs();
+    }
+
+    // Mechanical momentum row: dL_mech/dt - tau_net = 0.
+    let f_omega = rate_mech - tau_net;
+    ws.add_matrix(omega_aux_idx, omega_aux_idx, alpha_mech * j_rotor + b_visc);
+    ws.add_matrix(omega_aux_idx, ind_aux_idx, -k_t);
+    ws.add_rhs(omega_aux_idx, -f_omega);
+    if let Some(s) = row_scale.get_mut(omega_aux_idx) {
+        *s += rate_mech.abs() + tau_net.abs();
+    }
+
+    if ctx.active_branch_gmin > 0.0 {
+        stamp_linear_conductance(
+            ws,
+            row_scale,
+            pos,
+            neg,
+            v_pos,
+            v_neg,
+            ctx.active_branch_gmin,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn sync_dc_motor(
+    stage: IntegrationStage,
+    x_hat: &[f64],
+    pos: Option<usize>,
+    neg: Option<usize>,
+    ind_aux_idx: usize,
+    omega_aux_idx: usize,
+    inductance_h: f64,
+    parasitic_cap_f: f64,
+    k_t: f64,
+    j_rotor: f64,
+    b_visc: f64,
+    r_contact_pos: f64,
+    r_contact_neg: f64,
+    ind_slot: usize,
+    cap_slot: usize,
+    motor_slot: usize,
+    cap_hist: &[CapacitorBranchState],
+    cap_stage1: &[CapacitorBranchState],
+    cap_out: &mut [CapacitorBranchState],
+    ind_hist: &[InductorBranchState],
+    ind_stage1: &[InductorBranchState],
+    ind_out: &mut [InductorBranchState],
+    motor_hist: &[DcMotorRuntimeState],
+    motor_stage1: &[DcMotorRuntimeState],
+    motor_out: &mut [DcMotorRuntimeState],
+) {
+    let i_aux = x_hat.get(ind_aux_idx).copied().unwrap_or(0.0);
+    let omega = x_hat.get(omega_aux_idx).copied().unwrap_or(0.0);
+    let ind_h = ind_hist.get(ind_slot).copied().unwrap_or_default();
+    let ind_s1 = ind_stage1.get(ind_slot).copied().unwrap_or_default();
+    let (_, ind_next) = eval_inductor_branch(stage, inductance_h, i_aux, ind_h, ind_s1);
+    let r_contact_sum = clamp_min_preserving_non_finite(r_contact_pos, 0.0)
+        + clamp_min_preserving_non_finite(r_contact_neg, 0.0);
+    let v_ext = node_voltage(x_hat, pos) - node_voltage(x_hat, neg);
+    let cap_h = cap_hist.get(cap_slot).copied().unwrap_or_default();
+    let cap_s1 = cap_stage1.get(cap_slot).copied().unwrap_or_default();
+    let (_, cap_next) = eval_capacitor_branch(
+        stage,
+        clamp_min_preserving_non_finite(parasitic_cap_f, 0.0),
+        r_contact_sum,
+        v_ext,
+        cap_h,
+        cap_s1,
+    );
+    let motor_h = motor_hist.get(motor_slot).copied().unwrap_or_default();
+    let motor_s1 = motor_stage1.get(motor_slot).copied().unwrap_or_default();
+    let (alpha_mech, l_ref, rate_bias) = mechanical_stage_params(stage, motor_h, motor_s1);
+    let rate_mech = alpha_mech * (j_rotor * omega - l_ref) + rate_bias;
+    let tau_net = k_t * i_aux - b_visc * omega;
+    let _ = rate_mech;
+    if let Some(slot) = ind_out.get_mut(ind_slot) {
+        *slot = ind_next;
+    }
+    if let Some(slot) = cap_out.get_mut(cap_slot) {
+        *slot = cap_next;
+    }
+    if let Some(slot) = motor_out.get_mut(motor_slot) {
+        *slot = DcMotorRuntimeState {
+            winding_inductor: ind_next,
+            parasitic_cap: cap_next,
+            omega_rad_s: omega,
+            l_mech: j_rotor * omega,
+            net_torque_nm: tau_net,
+            rotor_angle_rad: motor_h.rotor_angle_rad,
+        };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn stamp_capacitor_electrolytic(
+    ws: &mut HybridLinearWorkspace,
+    row_scale: &mut [f64],
+    ctx: &mut StampContext<'_>,
+    pos: Option<usize>,
+    pos_prime: Option<usize>,
+    neg: Option<usize>,
+    capacitance_f: f64,
+    rated_voltage_v: f64,
+    r_esr_ohm: f64,
+    r_contact_pos: f64,
+    r_contact_neg: f64,
+    cap_slot: usize,
+    junc_slot: usize,
+) {
+    if !capacitance_f.is_finite()
+        || capacitance_f <= 0.0
+        || !rated_voltage_v.is_finite()
+        || rated_voltage_v <= 0.0
+        || !r_esr_ohm.is_finite()
+        || r_esr_ohm < 0.0
+        || !r_contact_pos.is_finite()
+        || r_contact_pos < 0.0
+        || !r_contact_neg.is_finite()
+        || r_contact_neg < 0.0
+    {
+        record_non_finite(ctx);
+    }
+    if pos_prime != pos {
+        let v_pos = node_voltage(ctx.x_hat, pos);
+        let v_pp = node_voltage(ctx.x_hat, pos_prime);
+        let r_s_valid = r_esr_ohm.is_finite()
+            && r_esr_ohm >= 0.0
+            && r_contact_pos.is_finite()
+            && r_contact_pos >= 0.0
+            && r_contact_neg.is_finite()
+            && r_contact_neg >= 0.0;
+        let g_rs = if r_s_valid {
+            1.0 / (r_esr_ohm + r_contact_pos + r_contact_neg).max(MIN_RESISTOR_OHM)
+        } else {
+            record_non_finite(ctx);
+            f64::NAN
+        };
+        stamp_linear_conductance(ws, row_scale, pos, pos_prime, v_pos, v_pp, g_rs);
+    }
+
+    let v_pos_prime = node_voltage(ctx.x_hat, pos_prime);
+    let v_neg = node_voltage(ctx.x_hat, neg);
+    let v_cap_hat = v_pos_prime - v_neg;
+    let v_rev_hat = -v_cap_hat;
+    let v_rev_ref = ctx.junc_v_ref.get(junc_slot).copied().unwrap_or(0.0);
+    let vt = thermal_voltage_vt(T_NOM_K);
+    let n_rev_vt = vt;
+    let v_crit_rev = junction_vcrit(n_rev_vt, ELECTROLYTIC_REV_IS_A);
+    let lim = pnjlim_bidirectional(v_rev_hat, v_rev_ref, n_rev_vt, v_crit_rev, None, 2.0 * vt);
+    if let Some(slot) = ctx.junc_v_ref.get_mut(junc_slot) {
+        *slot = lim.v_lim;
+    }
+    if lim.clamped {
+        *ctx.any_pnjlim_clamped = true;
+    }
+    *ctx.max_pnjlim_delta = max_preserving_nan(*ctx.max_pnjlim_delta, lim.abs_delta);
+    if !lim.v_lim.is_finite() || !lim.abs_delta.is_finite() {
+        record_non_finite(ctx);
+    } else if lim.abs_delta > *ctx.worst_clamp_delta {
+        *ctx.worst_clamp_delta = lim.abs_delta;
+        *ctx.worst_clamp_entity = ctx.current_entity;
+    }
+
+    let v_cap_lim = -lim.v_lim;
+    let i_rev = (Dual::variable(lim.v_lim) / n_rev_vt).exp_m1() * ELECTROLYTIC_REV_IS_A;
+    let i_leak = -i_rev.val;
+    let g_leak = i_rev.d_v;
+    let hist = ctx.cap_hist.get(cap_slot).copied().unwrap_or_default();
+    let stage1 = ctx.cap_stage1.get(cap_slot).copied().unwrap_or_default();
+    let (alpha, q_ref, i_bias) = capacitor_stage_params(ctx.stage, hist, stage1);
+    let c_eff = clamp_min_preserving_non_finite(capacitance_f, 0.0);
+    let q_lim = c_eff * v_cap_lim;
+    let i_cap = alpha * (q_lim - q_ref) + i_bias;
+    if let Some(slot) = ctx.cap_out.get_mut(cap_slot) {
+        *slot = CapacitorBranchState {
+            q: q_lim,
+            dv: v_cap_lim,
+            i_c: i_cap,
+        };
+    }
+    let j_f = g_leak + alpha * c_eff;
+    let f_eff = (i_leak + i_cap) + j_f * (v_cap_hat - v_cap_lim);
+    if !j_f.is_finite()
+        || !f_eff.is_finite()
+        || !i_leak.is_finite()
+        || !i_cap.is_finite()
+        || !q_lim.is_finite()
+    {
+        record_non_finite(ctx);
+    }
+    ws.stamp_conductance(pos_prime, neg, j_f);
+    ws.stamp_current(pos_prime, neg, f_eff);
+    let abs_scale = i_leak.abs() + i_cap.abs();
+    if let Some(p) = pos_prime {
+        if let Some(s) = row_scale.get_mut(p) {
+            *s += abs_scale;
+        }
+    }
+    if let Some(n) = neg {
+        if let Some(s) = row_scale.get_mut(n) {
+            *s += abs_scale;
+        }
+    }
+    if ctx.active_branch_gmin > 0.0 {
+        stamp_linear_conductance(
+            ws,
+            row_scale,
+            pos_prime,
+            neg,
+            v_pos_prime,
+            v_neg,
+            ctx.active_branch_gmin,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn sync_capacitor_electrolytic(
+    stage: IntegrationStage,
+    x_hat: &[f64],
+    pos_prime: Option<usize>,
+    neg: Option<usize>,
+    capacitance_f: f64,
+    cap_slot: usize,
+    cap_hist: &[CapacitorBranchState],
+    cap_stage1: &[CapacitorBranchState],
+    cap_out: &mut [CapacitorBranchState],
+) {
+    let v_cap = node_voltage(x_hat, pos_prime) - node_voltage(x_hat, neg);
+    let hist = cap_hist.get(cap_slot).copied().unwrap_or_default();
+    let stage1 = cap_stage1.get(cap_slot).copied().unwrap_or_default();
+    let (alpha, q_ref, i_bias) = capacitor_stage_params(stage, hist, stage1);
+    let q = capacitance_f * v_cap;
+    let i_c = alpha * (q - q_ref) + i_bias;
+    if let Some(slot) = cap_out.get_mut(cap_slot) {
+        *slot = CapacitorBranchState { q, dv: v_cap, i_c };
     }
 }
 
@@ -1021,6 +1643,26 @@ impl DeviceInstance {
                     || c_prime == Some(row)
                     || e_prime == Some(row)
             }
+            Self::DcMotorBrushed {
+                pos,
+                neg,
+                ind_aux_idx,
+                omega_aux_idx,
+                ..
+            } => pos == Some(row) || neg == Some(row) || ind_aux_idx == row || omega_aux_idx == row,
+            Self::BenchSupplyVariableDc {
+                pos, neg, aux_idx, ..
+            } => pos == Some(row) || neg == Some(row) || aux_idx == row,
+            Self::CapacitorElectrolytic {
+                pos,
+                pos_prime,
+                neg,
+                ..
+            } => pos == Some(row) || pos_prime == Some(row) || neg == Some(row),
+            Self::SwitchTactileSpst { pos, neg, .. } => pos == Some(row) || neg == Some(row),
+            Self::SwitchSpdt { common, a, b, .. } => {
+                common == Some(row) || a == Some(row) || b == Some(row)
+            }
         }
     }
 
@@ -1166,6 +1808,76 @@ impl DeviceInstance {
                     || !r_contact_c.is_finite()
                     || !r_contact_e.is_finite()
             }
+            Self::DcMotorBrushed {
+                inductance_h,
+                r_arm_ohm,
+                parasitic_cap_f,
+                k_t,
+                k_e,
+                j_rotor,
+                b_visc,
+                v_arc_v,
+                r_contact_pos,
+                r_contact_neg,
+                ..
+            } => {
+                !inductance_h.is_finite()
+                    || !r_arm_ohm.is_finite()
+                    || !parasitic_cap_f.is_finite()
+                    || !k_t.is_finite()
+                    || !k_e.is_finite()
+                    || !j_rotor.is_finite()
+                    || !b_visc.is_finite()
+                    || !v_arc_v.is_finite()
+                    || !r_contact_pos.is_finite()
+                    || !r_contact_neg.is_finite()
+            }
+            Self::BenchSupplyVariableDc {
+                v_set_v,
+                i_limit_a,
+                r_series_ohm,
+                r_contact_pos,
+                r_contact_neg,
+                ..
+            } => {
+                !v_set_v.is_finite()
+                    || !i_limit_a.is_finite()
+                    || !r_series_ohm.is_finite()
+                    || !r_contact_pos.is_finite()
+                    || !r_contact_neg.is_finite()
+            }
+            Self::CapacitorElectrolytic {
+                capacitance_f,
+                rated_voltage_v,
+                r_esr_ohm,
+                r_contact_pos,
+                r_contact_neg,
+                ..
+            } => {
+                !capacitance_f.is_finite()
+                    || !rated_voltage_v.is_finite()
+                    || !r_esr_ohm.is_finite()
+                    || !r_contact_pos.is_finite()
+                    || !r_contact_neg.is_finite()
+            }
+            Self::SwitchTactileSpst {
+                r_on_ohm,
+                r_contact_pos,
+                r_contact_neg,
+                ..
+            } => !r_on_ohm.is_finite() || !r_contact_pos.is_finite() || !r_contact_neg.is_finite(),
+            Self::SwitchSpdt {
+                r_on_ohm,
+                r_contact_com,
+                r_contact_a,
+                r_contact_b,
+                ..
+            } => {
+                !r_on_ohm.is_finite()
+                    || !r_contact_com.is_finite()
+                    || !r_contact_a.is_finite()
+                    || !r_contact_b.is_finite()
+            }
         }
     }
 
@@ -1216,11 +1928,25 @@ impl DeviceInstance {
                     *slot = p * (v_bp - v_cp);
                 }
             }
+            Self::CapacitorElectrolytic {
+                pos_prime,
+                neg,
+                junc_slot,
+                ..
+            } => {
+                if let Some(slot) = junc_v_ref.get_mut(junc_slot) {
+                    *slot = -(node_voltage(x, pos_prime) - node_voltage(x, neg));
+                }
+            }
             Self::ResistorCarbon { .. }
             | Self::Potentiometer3Pin { .. }
             | Self::CapacitorCeramic { .. }
             | Self::InductorAxial { .. }
-            | Self::BatteryDcWithEsr { .. } => {}
+            | Self::BatteryDcWithEsr { .. }
+            | Self::DcMotorBrushed { .. }
+            | Self::BenchSupplyVariableDc { .. }
+            | Self::SwitchTactileSpst { .. }
+            | Self::SwitchSpdt { .. } => {}
         }
     }
 
@@ -1567,6 +2293,230 @@ impl DeviceInstance {
                     junc_slot_bc,
                 );
             }
+            Self::DcMotorBrushed {
+                pos,
+                neg,
+                ind_aux_idx,
+                omega_aux_idx,
+                inductance_h,
+                r_arm_ohm,
+                parasitic_cap_f,
+                k_t,
+                k_e,
+                j_rotor,
+                b_visc,
+                v_arc_v,
+                r_contact_pos,
+                r_contact_neg,
+                ind_slot,
+                cap_slot,
+                motor_slot,
+            } => {
+                stamp_dc_motor(
+                    ws,
+                    row_scale,
+                    ctx,
+                    pos,
+                    neg,
+                    ind_aux_idx,
+                    omega_aux_idx,
+                    inductance_h,
+                    r_arm_ohm,
+                    parasitic_cap_f,
+                    k_t,
+                    k_e,
+                    j_rotor,
+                    b_visc,
+                    v_arc_v,
+                    r_contact_pos,
+                    r_contact_neg,
+                    ind_slot,
+                    cap_slot,
+                    motor_slot,
+                );
+            }
+            Self::BenchSupplyVariableDc {
+                pos,
+                neg,
+                aux_idx,
+                v_set_v,
+                i_limit_a,
+                r_series_ohm,
+                r_contact_pos,
+                r_contact_neg,
+            } => {
+                let v_pos = node_voltage(ctx.x_hat, pos);
+                let v_neg = node_voltage(ctx.x_hat, neg);
+                let i_aux = ctx.x_hat.get(aux_idx).copied().unwrap_or(0.0);
+                let r_tot = clamp_min_preserving_non_finite(r_series_ohm, 0.0)
+                    + clamp_min_preserving_non_finite(r_contact_pos, 0.0)
+                    + clamp_min_preserving_non_finite(r_contact_neg, 0.0);
+                let v_set_t = v_set_v
+                    * raised_cosine(
+                        ctx.t_base_fs,
+                        ctx.substep_offset_fs,
+                        ctx.cold_start_t0_fs,
+                        ctx.startup_ramp_fs,
+                    );
+                let i_knee_raw = BENCH_CC_KNEE_FRACTION * i_limit_a;
+                let i_knee_valid = i_knee_raw.is_finite() && i_knee_raw > 0.0;
+                if !r_tot.is_finite()
+                    || !v_set_t.is_finite()
+                    || !i_knee_valid
+                    || !v_set_v.is_finite()
+                    || !i_limit_a.is_finite()
+                    || i_limit_a <= 0.0
+                    || r_series_ohm < 0.0
+                    || r_contact_pos < 0.0
+                    || r_contact_neg < 0.0
+                {
+                    record_non_finite(ctx);
+                }
+                let i_knee = if i_knee_valid { i_knee_raw } else { 1.0 };
+                let sp0 = Dual::constant(-i_limit_a / i_knee).softplus().val;
+                let i_load_dual = -Dual::variable(i_aux);
+                let arg = (i_load_dual - i_limit_a) / i_knee;
+                let droop =
+                    (arg.softplus() - Dual::constant(sp0)) * (BENCH_CC_RESISTANCE_OHM * i_knee);
+                let v_out = Dual::constant(v_set_t) - droop;
+                if !v_out.val.is_finite() || !v_out.d_v.is_finite() {
+                    record_non_finite(ctx);
+                }
+                ws.stamp_current(pos, neg, i_aux);
+                let abs_i = i_aux.abs();
+                if let Some(p) = pos {
+                    ws.add_matrix(p, aux_idx, 1.0);
+                    ws.add_matrix(aux_idx, p, 1.0);
+                    if let Some(s) = row_scale.get_mut(p) {
+                        *s += abs_i;
+                    }
+                }
+                if let Some(n) = neg {
+                    ws.add_matrix(n, aux_idx, -1.0);
+                    ws.add_matrix(aux_idx, n, -1.0);
+                    if let Some(s) = row_scale.get_mut(n) {
+                        *s += abs_i;
+                    }
+                }
+                // Never attach active_branch_gmin across voltage sources.
+                let f_aux = (v_pos - v_neg) - r_tot * i_aux - v_out.val;
+                ws.add_matrix(aux_idx, aux_idx, -r_tot - v_out.d_v);
+                ws.add_rhs(aux_idx, -f_aux);
+                if let Some(s) = row_scale.get_mut(aux_idx) {
+                    *s += v_pos.abs() + v_neg.abs() + (r_tot * i_aux).abs() + v_out.val.abs();
+                }
+            }
+            Self::CapacitorElectrolytic {
+                pos,
+                pos_prime,
+                neg,
+                capacitance_f,
+                rated_voltage_v,
+                r_esr_ohm,
+                r_contact_pos,
+                r_contact_neg,
+                cap_slot,
+                junc_slot,
+            } => {
+                stamp_capacitor_electrolytic(
+                    ws,
+                    row_scale,
+                    ctx,
+                    pos,
+                    pos_prime,
+                    neg,
+                    capacitance_f,
+                    rated_voltage_v,
+                    r_esr_ohm,
+                    r_contact_pos,
+                    r_contact_neg,
+                    cap_slot,
+                    junc_slot,
+                );
+            }
+            Self::SwitchTactileSpst {
+                pos,
+                neg,
+                closed,
+                r_on_ohm,
+                r_contact_pos,
+                r_contact_neg,
+                ramp_start_fs,
+                ramp_end_fs,
+                g_start,
+            } => {
+                let g = switch_spst_conductance(
+                    closed,
+                    r_on_ohm,
+                    r_contact_pos,
+                    r_contact_neg,
+                    ramp_start_fs,
+                    ramp_end_fs,
+                    g_start,
+                    ctx.t_base_fs,
+                    ctx.substep_offset_fs,
+                    ctx.active_branch_gmin,
+                );
+                if !g.is_finite() || r_on_ohm < 0.0 || r_contact_pos < 0.0 || r_contact_neg < 0.0 {
+                    record_non_finite(ctx);
+                }
+                let v_pos = node_voltage(ctx.x_hat, pos);
+                let v_neg = node_voltage(ctx.x_hat, neg);
+                stamp_linear_conductance(ws, row_scale, pos, neg, v_pos, v_neg, g);
+            }
+            Self::SwitchSpdt {
+                common,
+                a,
+                b,
+                throw_a,
+                r_on_ohm,
+                r_contact_com,
+                r_contact_a,
+                r_contact_b,
+                ramp_start_fs,
+                ramp_end_fs,
+                g_a_start,
+                g_b_start,
+            } => {
+                let (g_a, g_b) = switch_spdt_leg_conductances(
+                    throw_a,
+                    r_on_ohm,
+                    r_contact_a,
+                    r_contact_b,
+                    ramp_start_fs,
+                    ramp_end_fs,
+                    g_a_start,
+                    g_b_start,
+                    ctx.t_base_fs,
+                    ctx.substep_offset_fs,
+                    ctx.active_branch_gmin,
+                );
+                let r_cw = clamp_min_preserving_non_finite(r_contact_com, 0.0);
+                let (g_ca, g_cb, g_ab) = if r_cw == 0.0 {
+                    (g_a, g_b, 0.0)
+                } else {
+                    let denom = 1.0 + r_cw * (g_a + g_b);
+                    (g_a / denom, g_b / denom, (g_a * g_b * r_cw) / denom)
+                };
+                if !g_ca.is_finite()
+                    || !g_cb.is_finite()
+                    || !g_ab.is_finite()
+                    || r_on_ohm < 0.0
+                    || r_contact_com < 0.0
+                    || r_contact_a < 0.0
+                    || r_contact_b < 0.0
+                {
+                    record_non_finite(ctx);
+                }
+                let v_com = node_voltage(ctx.x_hat, common);
+                let v_a = node_voltage(ctx.x_hat, a);
+                let v_b = node_voltage(ctx.x_hat, b);
+                stamp_linear_conductance(ws, row_scale, common, a, v_com, v_a, g_ca);
+                stamp_linear_conductance(ws, row_scale, common, b, v_com, v_b, g_cb);
+                if g_ab > 0.0 {
+                    stamp_linear_conductance(ws, row_scale, a, b, v_a, v_b, g_ab);
+                }
+            }
         }
     }
 
@@ -1584,6 +2534,9 @@ impl DeviceInstance {
         ind_hist: &[InductorBranchState],
         ind_stage1: &[InductorBranchState],
         ind_out: &mut [InductorBranchState],
+        motor_hist: &[DcMotorRuntimeState],
+        motor_stage1: &[DcMotorRuntimeState],
+        motor_out: &mut [DcMotorRuntimeState],
     ) {
         match *self {
             Self::CapacitorCeramic {
@@ -1670,9 +2623,76 @@ impl DeviceInstance {
                     cap_out,
                 );
             }
+            Self::DcMotorBrushed {
+                pos,
+                neg,
+                ind_aux_idx,
+                omega_aux_idx,
+                inductance_h,
+                parasitic_cap_f,
+                k_t,
+                j_rotor,
+                b_visc,
+                r_contact_pos,
+                r_contact_neg,
+                ind_slot,
+                cap_slot,
+                motor_slot,
+                ..
+            } => {
+                sync_dc_motor(
+                    stage,
+                    x_hat,
+                    pos,
+                    neg,
+                    ind_aux_idx,
+                    omega_aux_idx,
+                    inductance_h,
+                    parasitic_cap_f,
+                    k_t,
+                    j_rotor,
+                    b_visc,
+                    r_contact_pos,
+                    r_contact_neg,
+                    ind_slot,
+                    cap_slot,
+                    motor_slot,
+                    cap_hist,
+                    cap_stage1,
+                    cap_out,
+                    ind_hist,
+                    ind_stage1,
+                    ind_out,
+                    motor_hist,
+                    motor_stage1,
+                    motor_out,
+                );
+            }
+            Self::CapacitorElectrolytic {
+                pos_prime,
+                neg,
+                capacitance_f,
+                cap_slot,
+                ..
+            } => {
+                sync_capacitor_electrolytic(
+                    stage,
+                    x_hat,
+                    pos_prime,
+                    neg,
+                    capacitance_f,
+                    cap_slot,
+                    cap_hist,
+                    cap_stage1,
+                    cap_out,
+                );
+            }
             Self::ResistorCarbon { .. }
             | Self::Potentiometer3Pin { .. }
-            | Self::BatteryDcWithEsr { .. } => {}
+            | Self::BatteryDcWithEsr { .. }
+            | Self::BenchSupplyVariableDc { .. }
+            | Self::SwitchTactileSpst { .. }
+            | Self::SwitchSpdt { .. } => {}
         }
     }
 }

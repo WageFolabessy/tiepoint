@@ -10,19 +10,23 @@ use crate::autodiff::Dual;
 use crate::breakpoints::BreakpointQueue;
 use crate::devices::{
     DeviceInstance, IntegrationStage, StampContext, VoltageWaveform, node_voltage,
-    stamp_cshunt_branch, stamp_linear_conductance,
+    stamp_cshunt_branch, stamp_linear_conductance, switch_spdt_leg_conductances,
+    switch_spst_conductance,
 };
 use crate::linear::HybridLinearWorkspace;
 use crate::semiconductor::{
     BjtModelParams, BjtPolarity, DiodeModelParams, T_NOM_K, eval_bjt_intrinsic,
     eval_diode_intrinsic, led_emission_intensity,
 };
-use crate::state::{BjtRuntimeState, CapacitorBranchState, InductorBranchState};
+use crate::state::{
+    BjtRuntimeState, CapacitorBranchState, DcMotorRuntimeState, InductorBranchState,
+};
 use crate::time::{
-    ABSTOL_I, ABSTOL_RATE_PHI, ABSTOL_RATE_Q, CHGTOL, DEFAULT_BDF1_REFRESH_DT_FS, DEFAULT_CSHUNT_F,
-    DEFAULT_STARTUP_RAMP_FS, DT_MAX_FS, DT_MIN_FS, FLOAT_PIN_GMIN, FemtoClock, NOMINAL_BRANCH_GMIN,
-    RELTOL, TR_BDF2_C0, TR_BDF2_GAMMA, TR_BDF2_JACOBIAN_SCALE, VNTOL, dt_fs_to_sec,
-    dt_sec_to_fs_clamped,
+    ABSTOL_I, ABSTOL_RATE_LMECH, ABSTOL_RATE_PHI, ABSTOL_RATE_Q, CHGTOL,
+    DEFAULT_BDF1_REFRESH_DT_FS, DEFAULT_CSHUNT_F, DEFAULT_STARTUP_RAMP_FS, DEFAULT_SWITCH_RAMP_FS,
+    DT_MAX_FS, DT_MIN_FS, FLOAT_PIN_GMIN, FemtoClock, NOMINAL_BRANCH_GMIN, OMEGA_ABSTOL,
+    QUAD_W_GAMMA, QUAD_W0, QUAD_W1, RELTOL, TR_BDF2_C0, TR_BDF2_GAMMA, TR_BDF2_JACOBIAN_SCALE,
+    VNTOL, dt_fs_to_sec, dt_sec_to_fs_clamped,
 };
 
 /// Maximum retry iterations per `MnaIsland::step` call before faulting.
@@ -237,6 +241,72 @@ enum PendingDevice {
         junc_slot_be: usize,
         junc_slot_bc: usize,
     },
+    DcMotorBrushed {
+        pos: Option<usize>,
+        neg: Option<usize>,
+        ind_aux_offset: usize,
+        omega_aux_offset: usize,
+        inductance_h: f64,
+        r_arm_ohm: f64,
+        parasitic_cap_f: f64,
+        k_t: f64,
+        k_e: f64,
+        j_rotor: f64,
+        b_visc: f64,
+        v_arc_v: f64,
+        r_contact_pos: f64,
+        r_contact_neg: f64,
+        ind_slot: usize,
+        cap_slot: usize,
+        motor_slot: usize,
+    },
+    BenchSupplyVariableDc {
+        pos: Option<usize>,
+        neg: Option<usize>,
+        aux_offset: usize,
+        v_set_v: f64,
+        i_limit_a: f64,
+        r_series_ohm: f64,
+        r_contact_pos: f64,
+        r_contact_neg: f64,
+    },
+    CapacitorElectrolytic {
+        pos: Option<usize>,
+        pos_prime: Option<usize>,
+        neg: Option<usize>,
+        capacitance_f: f64,
+        rated_voltage_v: f64,
+        r_esr_ohm: f64,
+        r_contact_pos: f64,
+        r_contact_neg: f64,
+        cap_slot: usize,
+        junc_slot: usize,
+    },
+    SwitchTactileSpst {
+        pos: Option<usize>,
+        neg: Option<usize>,
+        closed: bool,
+        r_on_ohm: f64,
+        r_contact_pos: f64,
+        r_contact_neg: f64,
+        ramp_start_fs: u128,
+        ramp_end_fs: u128,
+        g_start: f64,
+    },
+    SwitchSpdt {
+        common: Option<usize>,
+        a: Option<usize>,
+        b: Option<usize>,
+        throw_a: bool,
+        r_on_ohm: f64,
+        r_contact_com: f64,
+        r_contact_a: f64,
+        r_contact_b: f64,
+        ramp_start_fs: u128,
+        ramp_end_fs: u128,
+        g_a_start: f64,
+        g_b_start: f64,
+    },
 }
 
 /// Topology builder that allocates all [`MnaIsland`] buffers once off the hot loop.
@@ -252,6 +322,7 @@ pub struct IslandBuilder {
     ind_count: usize,
     junc_count: usize,
     aux_count: usize,
+    motor_count: usize,
 }
 
 impl IslandBuilder {
@@ -269,6 +340,7 @@ impl IslandBuilder {
             ind_count: 0,
             junc_count: 0,
             aux_count: 0,
+            motor_count: 0,
         }
     }
 
@@ -726,12 +798,201 @@ impl IslandBuilder {
         )
     }
 
+    /// Adds a brushed DC motor with two MNA aux rows (winding current and
+    /// mechanical angular velocity) and returns its device index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_dc_motor(
+        &mut self,
+        pos: NetId,
+        neg: NetId,
+        r_arm_ohm: f64,
+        inductance_h: f64,
+        parasitic_cap_f: f64,
+        k_t: f64,
+        k_e: f64,
+        j_rotor: f64,
+        b_visc: f64,
+        v_arc_v: f64,
+        r_contact_pos: f64,
+        r_contact_neg: f64,
+    ) -> usize {
+        let p = self.node(pos);
+        let n = self.node(neg);
+        let ind_slot = self.ind_count;
+        self.ind_count += 1;
+        let cap_slot = self.cap_count;
+        self.cap_count += 1;
+        let motor_slot = self.motor_count;
+        self.motor_count += 1;
+        let ind_aux_offset = self.aux_count;
+        self.aux_count += 1;
+        let omega_aux_offset = self.aux_count;
+        self.aux_count += 1;
+        let idx = self.pending_devices.len();
+        self.pending_devices.push(PendingDevice::DcMotorBrushed {
+            pos: p,
+            neg: n,
+            ind_aux_offset,
+            omega_aux_offset,
+            inductance_h,
+            r_arm_ohm,
+            parasitic_cap_f,
+            k_t,
+            k_e,
+            j_rotor,
+            b_visc,
+            v_arc_v,
+            r_contact_pos,
+            r_contact_neg,
+            ind_slot,
+            cap_slot,
+            motor_slot,
+        });
+        self.device_entities.push(None);
+        idx
+    }
+
+    /// Adds a CV/CC variable bench supply and returns its device index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_bench_supply(
+        &mut self,
+        pos: NetId,
+        neg: NetId,
+        v_set_v: f64,
+        i_limit_a: f64,
+        r_series_ohm: f64,
+        r_contact_pos: f64,
+        r_contact_neg: f64,
+    ) -> usize {
+        let p = self.node(pos);
+        let n = self.node(neg);
+        let aux_offset = self.aux_count;
+        self.aux_count += 1;
+        let idx = self.pending_devices.len();
+        self.pending_devices
+            .push(PendingDevice::BenchSupplyVariableDc {
+                pos: p,
+                neg: n,
+                aux_offset,
+                v_set_v,
+                i_limit_a,
+                r_series_ohm,
+                r_contact_pos,
+                r_contact_neg,
+            });
+        self.device_entities.push(None);
+        idx
+    }
+
+    /// Adds an electrolytic capacitor, folding `r_esr` and lead contacts into
+    /// `pos_prime` and returns its device index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_capacitor_electrolytic(
+        &mut self,
+        pos: NetId,
+        neg: NetId,
+        capacitance_f: f64,
+        rated_voltage_v: f64,
+        r_esr_ohm: f64,
+        r_contact_pos: f64,
+        r_contact_neg: f64,
+    ) -> usize {
+        let p = self.node(pos);
+        let n = self.node(neg);
+        let pos_prime = self.allocate_pos_prime(p, r_esr_ohm, r_contact_pos, r_contact_neg);
+        let cap_slot = self.cap_count;
+        self.cap_count += 1;
+        let junc_slot = self.junc_count;
+        self.junc_count += 1;
+        let idx = self.pending_devices.len();
+        self.pending_devices
+            .push(PendingDevice::CapacitorElectrolytic {
+                pos: p,
+                pos_prime,
+                neg: n,
+                capacitance_f,
+                rated_voltage_v,
+                r_esr_ohm,
+                r_contact_pos,
+                r_contact_neg,
+                cap_slot,
+                junc_slot,
+            });
+        self.device_entities.push(None);
+        idx
+    }
+
+    /// Adds a tactile SPST switch (initially at its steady target) and returns
+    /// its device index.
+    pub fn add_switch_tactile_spst(
+        &mut self,
+        pos: NetId,
+        neg: NetId,
+        closed: bool,
+        r_on_ohm: f64,
+        r_contact_pos: f64,
+        r_contact_neg: f64,
+    ) -> usize {
+        let p = self.node(pos);
+        let n = self.node(neg);
+        let idx = self.pending_devices.len();
+        self.pending_devices.push(PendingDevice::SwitchTactileSpst {
+            pos: p,
+            neg: n,
+            closed,
+            r_on_ohm,
+            r_contact_pos,
+            r_contact_neg,
+            ramp_start_fs: 0,
+            ramp_end_fs: 0,
+            g_start: 0.0,
+        });
+        self.device_entities.push(None);
+        idx
+    }
+
+    /// Adds a SPDT switch (initially at its steady target) and returns its
+    /// device index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_switch_spdt(
+        &mut self,
+        common: NetId,
+        a: NetId,
+        b: NetId,
+        throw_a: bool,
+        r_on_ohm: f64,
+        r_contact_com: f64,
+        r_contact_a: f64,
+        r_contact_b: f64,
+    ) -> usize {
+        let c = self.node(common);
+        let na = self.node(a);
+        let nb = self.node(b);
+        let idx = self.pending_devices.len();
+        self.pending_devices.push(PendingDevice::SwitchSpdt {
+            common: c,
+            a: na,
+            b: nb,
+            throw_a,
+            r_on_ohm,
+            r_contact_com,
+            r_contact_a,
+            r_contact_b,
+            ramp_start_fs: 0,
+            ramp_end_fs: 0,
+            g_a_start: 0.0,
+            g_b_start: 0.0,
+        });
+        self.device_entities.push(None);
+        idx
+    }
+
     /// Finalizes the topology, allocates all solver/history/scratch buffers once,
     /// and initializes the island to Cold-Start state.
     pub fn build(self) -> MnaIsland {
         let num_nodes = self.node_nets.len();
         let dim = num_nodes + self.aux_count;
-        let devices = self
+        let devices: Vec<DeviceInstance> = self
             .pending_devices
             .into_iter()
             .map(|pd| match pd {
@@ -910,8 +1171,148 @@ impl IslandBuilder {
                     junc_slot_be,
                     junc_slot_bc,
                 },
+                PendingDevice::DcMotorBrushed {
+                    pos,
+                    neg,
+                    ind_aux_offset,
+                    omega_aux_offset,
+                    inductance_h,
+                    r_arm_ohm,
+                    parasitic_cap_f,
+                    k_t,
+                    k_e,
+                    j_rotor,
+                    b_visc,
+                    v_arc_v,
+                    r_contact_pos,
+                    r_contact_neg,
+                    ind_slot,
+                    cap_slot,
+                    motor_slot,
+                } => DeviceInstance::DcMotorBrushed {
+                    pos,
+                    neg,
+                    ind_aux_idx: num_nodes + ind_aux_offset,
+                    omega_aux_idx: num_nodes + omega_aux_offset,
+                    inductance_h,
+                    r_arm_ohm,
+                    parasitic_cap_f,
+                    k_t,
+                    k_e,
+                    j_rotor,
+                    b_visc,
+                    v_arc_v,
+                    r_contact_pos,
+                    r_contact_neg,
+                    ind_slot,
+                    cap_slot,
+                    motor_slot,
+                },
+                PendingDevice::BenchSupplyVariableDc {
+                    pos,
+                    neg,
+                    aux_offset,
+                    v_set_v,
+                    i_limit_a,
+                    r_series_ohm,
+                    r_contact_pos,
+                    r_contact_neg,
+                } => DeviceInstance::BenchSupplyVariableDc {
+                    pos,
+                    neg,
+                    aux_idx: num_nodes + aux_offset,
+                    v_set_v,
+                    i_limit_a,
+                    r_series_ohm,
+                    r_contact_pos,
+                    r_contact_neg,
+                },
+                PendingDevice::CapacitorElectrolytic {
+                    pos,
+                    pos_prime,
+                    neg,
+                    capacitance_f,
+                    rated_voltage_v,
+                    r_esr_ohm,
+                    r_contact_pos,
+                    r_contact_neg,
+                    cap_slot,
+                    junc_slot,
+                } => DeviceInstance::CapacitorElectrolytic {
+                    pos,
+                    pos_prime,
+                    neg,
+                    capacitance_f,
+                    rated_voltage_v,
+                    r_esr_ohm,
+                    r_contact_pos,
+                    r_contact_neg,
+                    cap_slot,
+                    junc_slot,
+                },
+                PendingDevice::SwitchTactileSpst {
+                    pos,
+                    neg,
+                    closed,
+                    r_on_ohm,
+                    r_contact_pos,
+                    r_contact_neg,
+                    ramp_start_fs,
+                    ramp_end_fs,
+                    g_start,
+                } => DeviceInstance::SwitchTactileSpst {
+                    pos,
+                    neg,
+                    closed,
+                    r_on_ohm,
+                    r_contact_pos,
+                    r_contact_neg,
+                    ramp_start_fs,
+                    ramp_end_fs,
+                    g_start,
+                },
+                PendingDevice::SwitchSpdt {
+                    common,
+                    a,
+                    b,
+                    throw_a,
+                    r_on_ohm,
+                    r_contact_com,
+                    r_contact_a,
+                    r_contact_b,
+                    ramp_start_fs,
+                    ramp_end_fs,
+                    g_a_start,
+                    g_b_start,
+                } => DeviceInstance::SwitchSpdt {
+                    common,
+                    a,
+                    b,
+                    throw_a,
+                    r_on_ohm,
+                    r_contact_com,
+                    r_contact_a,
+                    r_contact_b,
+                    ramp_start_fs,
+                    ramp_end_fs,
+                    g_a_start,
+                    g_b_start,
+                },
             })
             .collect();
+
+        let mut motor_omega_rows: Vec<usize> = devices
+            .iter()
+            .filter_map(|dev| match *dev {
+                DeviceInstance::DcMotorBrushed { omega_aux_idx, .. } => Some(omega_aux_idx),
+                _ => None,
+            })
+            .collect();
+        motor_omega_rows.sort_unstable();
+        let config_invalid = !self.config.cshunt_f.is_finite()
+            || self.config.cshunt_f < 0.0
+            || !self.config.nominal_branch_gmin.is_finite()
+            || self.config.nominal_branch_gmin < 0.0;
 
         let mut island = MnaIsland {
             island_id: self.island_id,
@@ -920,7 +1321,7 @@ impl IslandBuilder {
             island_time_fs: 0,
             current_dt_fs: self.config.initial_dt_fs.clamp(DT_MIN_FS, DT_MAX_FS),
             force_single_bdf1_refresh: false,
-            active_branch_gmin: self.config.nominal_branch_gmin.max(0.0),
+            active_branch_gmin: self.config.nominal_branch_gmin,
             cshunt_states: vec![CapacitorBranchState::default(); num_nodes],
             sol_n: vec![0.0; dim],
             sol_gamma: vec![0.0; dim],
@@ -931,8 +1332,9 @@ impl IslandBuilder {
             num_nodes,
             node_nets: self.node_nets,
             floating_pin_nodes: self.floating_pin_nodes,
-            cshunt_f: self.config.cshunt_f.max(0.0),
-            nominal_branch_gmin: self.config.nominal_branch_gmin.max(0.0),
+            cshunt_f: self.config.cshunt_f,
+            nominal_branch_gmin: self.config.nominal_branch_gmin,
+            config_invalid,
             cold_start_t0_fs: 0,
             startup_ramp_fs: self.config.startup_ramp_fs,
             initial_dt_fs: self.config.initial_dt_fs.clamp(DT_MIN_FS, DT_MAX_FS),
@@ -953,6 +1355,10 @@ impl IslandBuilder {
             ind_states: vec![InductorBranchState::default(); self.ind_count],
             ind_stage1: vec![InductorBranchState::default(); self.ind_count],
             ind_stage2: vec![InductorBranchState::default(); self.ind_count],
+            motor_states: vec![DcMotorRuntimeState::default(); self.motor_count],
+            motor_stage1: vec![DcMotorRuntimeState::default(); self.motor_count],
+            motor_stage2: vec![DcMotorRuntimeState::default(); self.motor_count],
+            motor_omega_rows,
             junc_v_ref: vec![0.0; self.junc_count],
 
             newton_x: vec![0.0; dim],
@@ -992,6 +1398,9 @@ pub struct MnaIsland {
     floating_pin_nodes: Vec<usize>,
     cshunt_f: f64,
     nominal_branch_gmin: f64,
+    /// True when `cshunt_f` or `nominal_branch_gmin` was non-finite or negative
+    /// at build time; `step()` faults to `FaultPaused` instead of masking it.
+    config_invalid: bool,
     cold_start_t0_fs: u128,
     startup_ramp_fs: u64,
     initial_dt_fs: u64,
@@ -1012,6 +1421,11 @@ pub struct MnaIsland {
     ind_states: Vec<InductorBranchState>,
     ind_stage1: Vec<InductorBranchState>,
     ind_stage2: Vec<InductorBranchState>,
+    motor_states: Vec<DcMotorRuntimeState>,
+    motor_stage1: Vec<DcMotorRuntimeState>,
+    motor_stage2: Vec<DcMotorRuntimeState>,
+    /// Sorted MNA rows of `MechanicalOmega` aux unknowns (Newton tolerance split).
+    motor_omega_rows: Vec<usize>,
     junc_v_ref: Vec<f64>,
 
     newton_x: Vec<f64>,
@@ -1035,6 +1449,9 @@ pub fn compute_conservative_lte_ratio(
     ind_hist: &[InductorBranchState],
     ind_stage1: &[InductorBranchState],
     ind_stage2: &[InductorBranchState],
+    motor_hist: &[DcMotorRuntimeState],
+    motor_stage1: &[DcMotorRuntimeState],
+    motor_stage2: &[DcMotorRuntimeState],
 ) -> f64 {
     let one_minus_gamma = 1.0 - TR_BDF2_GAMMA;
     let third_dt = dt_sec / 3.0;
@@ -1081,6 +1498,24 @@ pub fn compute_conservative_lte_ratio(
         let lte_phi = third_dt * (one_minus_gamma * h.v_l - s1.v_l + TR_BDF2_GAMMA * s2.v_l).abs();
         let tol_phi = RELTOL * h.phi.abs().max(s2.phi.abs()) + ind_rate_floor;
         let ratio = lte_phi / tol_phi;
+        if !ratio.is_finite() {
+            return ratio;
+        }
+        r_max = r_max.max(ratio);
+    }
+
+    let mech_rate_floor = dt_sec * ABSTOL_RATE_LMECH;
+    for ((h, s1), s2) in motor_hist
+        .iter()
+        .zip(motor_stage1.iter())
+        .zip(motor_stage2.iter())
+    {
+        let lte_lmech = third_dt
+            * (one_minus_gamma * h.net_torque_nm - s1.net_torque_nm
+                + TR_BDF2_GAMMA * s2.net_torque_nm)
+                .abs();
+        let tol_lmech = RELTOL * h.l_mech.abs().max(s2.l_mech.abs()) + mech_rate_floor;
+        let ratio = lte_lmech / tol_lmech;
         if !ratio.is_finite() {
             return ratio;
         }
@@ -1170,6 +1605,10 @@ fn solve_stage_newton(
     ind_hist: &[InductorBranchState],
     ind_stage1: &[InductorBranchState],
     ind_out: &mut [InductorBranchState],
+    motor_hist: &[DcMotorRuntimeState],
+    motor_stage1: &[DcMotorRuntimeState],
+    motor_out: &mut [DcMotorRuntimeState],
+    motor_omega_rows: &[usize],
 ) -> Result<usize, NewtonStageError> {
     let dim = ws.dim();
     let mut last_err = NewtonStageError {
@@ -1217,6 +1656,9 @@ fn solve_stage_newton(
                     ind_hist,
                     ind_stage1,
                     ind_out,
+                    motor_hist,
+                    motor_stage1,
+                    motor_out,
                 };
                 for (dev_idx, dev) in devices.iter().enumerate() {
                     ctx.current_entity = device_entities.get(dev_idx).copied().flatten();
@@ -1285,7 +1727,13 @@ fn solve_stage_newton(
                         worst_row = Some(i);
                         break;
                     }
-                    let abs_tol = if i < cfg.num_nodes { ABSTOL_I } else { VNTOL };
+                    let abs_tol = if motor_omega_rows.binary_search(&i).is_ok() {
+                        ABSTOL_RATE_LMECH
+                    } else if i < cfg.num_nodes {
+                        ABSTOL_I
+                    } else {
+                        VNTOL
+                    };
                     let tol = RELTOL * newton_row_scale[i] + abs_tol;
                     let ratio = neg_f.abs() / tol;
                     if ratio > worst_ratio || worst_row.is_none() {
@@ -1353,7 +1801,13 @@ fn solve_stage_newton(
                 }
                 let x_old = newton_x[i];
                 let x_new = x_old + dx;
-                let abs_tol = if i < cfg.num_nodes { VNTOL } else { ABSTOL_I };
+                let abs_tol = if motor_omega_rows.binary_search(&i).is_ok() {
+                    OMEGA_ABSTOL
+                } else if i < cfg.num_nodes {
+                    VNTOL
+                } else {
+                    ABSTOL_I
+                };
                 let tol = RELTOL * x_old.abs().max(x_new.abs()) + abs_tol;
                 if dx.abs() > tol {
                     delta_ok = false;
@@ -1404,8 +1858,17 @@ fn solve_stage_newton(
                 // Sync reactive branch states directly at the polished `newton_x`.
                 for dev in devices {
                     dev.sync_branch_state(
-                        cfg.stage, newton_x, cap_hist, cap_stage1, cap_out, ind_hist, ind_stage1,
+                        cfg.stage,
+                        newton_x,
+                        cap_hist,
+                        cap_stage1,
+                        cap_out,
+                        ind_hist,
+                        ind_stage1,
                         ind_out,
+                        motor_hist,
+                        motor_stage1,
+                        motor_out,
                     );
                 }
                 if cfg.cshunt_f > 0.0 {
@@ -1630,9 +2093,180 @@ impl MnaIsland {
         Some((i_b, i_c, i_e))
     }
 
+    /// Returns the committed [`DcMotorRuntimeState`] for `dev_idx`.
+    pub fn dc_motor_runtime_state(&self, dev_idx: usize) -> Option<DcMotorRuntimeState> {
+        let motor_slot = match *self.devices.get(dev_idx)? {
+            DeviceInstance::DcMotorBrushed { motor_slot, .. } => motor_slot,
+            _ => return None,
+        };
+        self.motor_states.get(motor_slot).copied()
+    }
+
     /// Requests exactly one `BDF-1` refresh micro-step on the next [`Self::step`].
     pub fn trigger_bdf1_refresh(&mut self) {
         self.force_single_bdf1_refresh = true;
+    }
+
+    /// Updates a bench supply's voltage setpoint in place (zero-alloc).
+    /// Returns `false` for non-bench devices or non-finite setpoints.
+    pub fn set_bench_supply_voltage(&mut self, dev_idx: usize, v_set_v: f64) -> bool {
+        if !v_set_v.is_finite() {
+            return false;
+        }
+        if let Some(DeviceInstance::BenchSupplyVariableDc { v_set_v: slot, .. }) =
+            self.devices.get_mut(dev_idx)
+        {
+            *slot = v_set_v;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates a bench supply's current limit in place (zero-alloc).
+    /// Returns `false` for non-bench devices or non-finite / non-positive limits.
+    pub fn set_bench_supply_current_limit(&mut self, dev_idx: usize, i_limit_a: f64) -> bool {
+        if !i_limit_a.is_finite() || i_limit_a <= 0.0 {
+            return false;
+        }
+        if let Some(DeviceInstance::BenchSupplyVariableDc {
+            i_limit_a: slot, ..
+        }) = self.devices.get_mut(dev_idx)
+        {
+            *slot = i_limit_a;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggles a tactile SPST switch, capturing the current conductance as
+    /// `g_start` and ramping to the new target over `DEFAULT_SWITCH_RAMP_FS`.
+    /// Idempotent when the switch is already in the requested state.
+    pub fn set_switch_spst_closed(&mut self, dev_idx: usize, closed: bool) -> bool {
+        let Some(dev) = self.devices.get(dev_idx) else {
+            return false;
+        };
+        let DeviceInstance::SwitchTactileSpst {
+            closed: current,
+            r_on_ohm,
+            r_contact_pos,
+            r_contact_neg,
+            ramp_start_fs,
+            ramp_end_fs,
+            g_start,
+            ..
+        } = *dev
+        else {
+            return false;
+        };
+        if current == closed {
+            return true;
+        }
+        let captured = switch_spst_conductance(
+            current,
+            r_on_ohm,
+            r_contact_pos,
+            r_contact_neg,
+            ramp_start_fs,
+            ramp_end_fs,
+            g_start,
+            self.island_time_fs,
+            0.0,
+            self.active_branch_gmin,
+        );
+        let ramp_end = self
+            .island_time_fs
+            .saturating_add(u128::from(DEFAULT_SWITCH_RAMP_FS));
+        if let Some(DeviceInstance::SwitchTactileSpst {
+            closed: target,
+            ramp_start_fs: rs,
+            ramp_end_fs: re,
+            g_start: gs,
+            ..
+        }) = self.devices.get_mut(dev_idx)
+        {
+            *target = closed;
+            *rs = self.island_time_fs;
+            *re = ramp_end;
+            *gs = captured;
+        } else {
+            return false;
+        }
+        let _ = self.breakpoints.schedule(ramp_end, self.island_time_fs);
+        self.current_dt_fs = self
+            .current_dt_fs
+            .min((DEFAULT_SWITCH_RAMP_FS / 20).max(DT_MIN_FS));
+        true
+    }
+
+    /// Throws a SPDT switch to `throw` (`0` = A, `1` = B), capturing both leg
+    /// conductances as `g_a_start` / `g_b_start` and ramping over
+    /// `DEFAULT_SWITCH_RAMP_FS`. Idempotent when already on that throw;
+    /// returns `false` for `throw > 1` or non-SPDT devices.
+    pub fn set_switch_spdt_throw(&mut self, dev_idx: usize, throw: u8) -> bool {
+        if throw > 1 {
+            return false;
+        }
+        let throw_a = throw == 0;
+        let Some(dev) = self.devices.get(dev_idx) else {
+            return false;
+        };
+        let DeviceInstance::SwitchSpdt {
+            throw_a: current,
+            r_on_ohm,
+            r_contact_a,
+            r_contact_b,
+            ramp_start_fs,
+            ramp_end_fs,
+            g_a_start,
+            g_b_start,
+            ..
+        } = *dev
+        else {
+            return false;
+        };
+        if current == throw_a {
+            return true;
+        }
+        let (captured_a, captured_b) = switch_spdt_leg_conductances(
+            current,
+            r_on_ohm,
+            r_contact_a,
+            r_contact_b,
+            ramp_start_fs,
+            ramp_end_fs,
+            g_a_start,
+            g_b_start,
+            self.island_time_fs,
+            0.0,
+            self.active_branch_gmin,
+        );
+        let ramp_end = self
+            .island_time_fs
+            .saturating_add(u128::from(DEFAULT_SWITCH_RAMP_FS));
+        if let Some(DeviceInstance::SwitchSpdt {
+            throw_a: target,
+            ramp_start_fs: rs,
+            ramp_end_fs: re,
+            g_a_start: ga,
+            g_b_start: gb,
+            ..
+        }) = self.devices.get_mut(dev_idx)
+        {
+            *target = throw_a;
+            *rs = self.island_time_fs;
+            *re = ramp_end;
+            *ga = captured_a;
+            *gb = captured_b;
+        } else {
+            return false;
+        }
+        let _ = self.breakpoints.schedule(ramp_end, self.island_time_fs);
+        self.current_dt_fs = self
+            .current_dt_fs
+            .min((DEFAULT_SWITCH_RAMP_FS / 20).max(DT_MIN_FS));
+        true
     }
 
     /// Updates a 3-pin potentiometer's normalized wiper position in place (zero-alloc).
@@ -1688,7 +2322,31 @@ impl MnaIsland {
         self.ind_states.fill(InductorBranchState::default());
         self.ind_stage1.fill(InductorBranchState::default());
         self.ind_stage2.fill(InductorBranchState::default());
+        self.motor_states.fill(DcMotorRuntimeState::default());
+        self.motor_stage1.fill(DcMotorRuntimeState::default());
+        self.motor_stage2.fill(DcMotorRuntimeState::default());
         self.junc_v_ref.fill(0.0);
+        for dev in &mut self.devices {
+            match dev {
+                DeviceInstance::SwitchTactileSpst {
+                    ramp_start_fs,
+                    ramp_end_fs,
+                    ..
+                } => {
+                    *ramp_start_fs = 0;
+                    *ramp_end_fs = 0;
+                }
+                DeviceInstance::SwitchSpdt {
+                    ramp_start_fs,
+                    ramp_end_fs,
+                    ..
+                } => {
+                    *ramp_start_fs = 0;
+                    *ramp_end_fs = 0;
+                }
+                _ => {}
+            }
+        }
 
         self.sol_n.fill(0.0);
         self.sol_gamma.fill(0.0);
@@ -1820,6 +2478,10 @@ impl MnaIsland {
             &self.ind_states,
             &self.ind_states,
             &mut self.ind_stage2,
+            &self.motor_states,
+            &self.motor_states,
+            &mut self.motor_stage2,
+            &self.motor_omega_rows,
         )
     }
 
@@ -1834,12 +2496,20 @@ impl MnaIsland {
         {
             *g = yn + TR_BDF2_GAMMA * (ynp1 - yn);
         }
+        // Trapezoidal rotor-angle advance from the committed history.
+        let dt_sec = dt_fs_to_sec(dt_fs);
+        for (hist, next) in self.motor_states.iter().zip(self.motor_stage2.iter_mut()) {
+            next.rotor_angle_rad = (hist.rotor_angle_rad
+                + 0.5 * (hist.omega_rad_s + next.omega_rad_s) * dt_sec)
+                .rem_euclid(std::f64::consts::TAU);
+        }
         self.sol_n.copy_from_slice(&self.sol_np1);
         self.sol_gamma.copy_from_slice(&self.cand_sol_gamma);
         self.sol_np1.copy_from_slice(&self.cand_sol_np1);
         self.cap_states.copy_from_slice(&self.cap_stage2);
         self.cshunt_states.copy_from_slice(&self.cshunt_stage2);
         self.ind_states.copy_from_slice(&self.ind_stage2);
+        self.motor_states.copy_from_slice(&self.motor_stage2);
         self.sync_committed_junction_refs();
 
         self.last_step_t_n_fs = t_start_fs;
@@ -1939,6 +2609,13 @@ impl MnaIsland {
         if let IslandStatus::FaultPaused { code, .. } = self.status {
             return Err(IslandStepError::FaultPaused(code));
         }
+        if self.config_invalid {
+            return Err(self.enter_fault_paused(NewtonStageError {
+                code: FaultCode::SingularJacobianMatrix,
+                offending_device: None,
+                non_finite_input: false,
+            }));
+        }
 
         let dim = self.linear_workspace.dim();
         let buffers_consistent = self.sol_n.len() == dim
@@ -1955,7 +2632,9 @@ impl MnaIsland {
             && self.cap_stage1.len() == self.cap_states.len()
             && self.cap_stage2.len() == self.cap_states.len()
             && self.ind_stage1.len() == self.ind_states.len()
-            && self.ind_stage2.len() == self.ind_states.len();
+            && self.ind_stage2.len() == self.ind_states.len()
+            && self.motor_stage1.len() == self.motor_states.len()
+            && self.motor_stage2.len() == self.motor_states.len();
         if !buffers_consistent {
             return Err(self.enter_fault_paused(NewtonStageError {
                 code: FaultCode::SingularJacobianMatrix,
@@ -2155,6 +2834,10 @@ impl MnaIsland {
                 &self.ind_states,
                 &self.ind_states,
                 &mut self.ind_stage1,
+                &self.motor_states,
+                &self.motor_states,
+                &mut self.motor_stage1,
+                &self.motor_omega_rows,
             ) {
                 Ok(iters) => iters,
                 Err(err) => {
@@ -2207,6 +2890,10 @@ impl MnaIsland {
                 &self.ind_states,
                 &self.ind_stage1,
                 &mut self.ind_stage2,
+                &self.motor_states,
+                &self.motor_stage1,
+                &mut self.motor_stage2,
+                &self.motor_omega_rows,
             ) {
                 Ok(iters) => iters,
                 Err(err) => {
@@ -2235,6 +2922,9 @@ impl MnaIsland {
                 &self.ind_states,
                 &self.ind_stage1,
                 &self.ind_stage2,
+                &self.motor_states,
+                &self.motor_stage1,
+                &self.motor_stage2,
             );
 
             if !r_lte.is_finite() || (r_lte > 1.0 && dt_fs > DT_MIN_FS) {
@@ -2257,12 +2947,27 @@ impl MnaIsland {
             }
 
             // Step accepted: commit history and solution buffers.
+            // 3-point quadrature rotor-angle advance (`SPEC.md` §2.C).
+            for ((hist, stage1), stage2) in self
+                .motor_states
+                .iter()
+                .zip(self.motor_stage1.iter())
+                .zip(self.motor_stage2.iter_mut())
+            {
+                stage2.rotor_angle_rad = (hist.rotor_angle_rad
+                    + dt_sec
+                        * (QUAD_W0 * hist.omega_rad_s
+                            + QUAD_W_GAMMA * stage1.omega_rad_s
+                            + QUAD_W1 * stage2.omega_rad_s))
+                    .rem_euclid(std::f64::consts::TAU);
+            }
             self.sol_n.copy_from_slice(&self.sol_np1);
             self.sol_gamma.copy_from_slice(&self.cand_sol_gamma);
             self.sol_np1.copy_from_slice(&self.cand_sol_np1);
             self.cap_states.copy_from_slice(&self.cap_stage2);
             self.cshunt_states.copy_from_slice(&self.cshunt_stage2);
             self.ind_states.copy_from_slice(&self.ind_stage2);
+            self.motor_states.copy_from_slice(&self.motor_stage2);
             self.sync_committed_junction_refs();
 
             self.last_step_t_n_fs = t_start_fs;
@@ -2867,6 +3572,9 @@ mod tests {
             &[],
             &[],
             &[],
+            &[],
+            &[],
+            &[],
         );
         // Raw LTE on linear current (quadratic charge) is 2-ULP machine noise (~1.5e-22 C);
         // divided by CHGTOL = 1e-14 C it is ~1.5e-8.
@@ -2895,6 +3603,9 @@ mod tests {
                     i_c: 3.0 * dt * dt,
                 }],
                 0.0,
+                &[],
+                &[],
+                &[],
                 &[],
                 &[],
                 &[],
@@ -3468,6 +4179,10 @@ mod tests {
             &i_c.ind_states,
             &i_c.ind_states,
             &mut i_c.ind_stage2,
+            &i_c.motor_states,
+            &i_c.motor_states,
+            &mut i_c.motor_stage2,
+            &i_c.motor_omega_rows,
         );
         assert!(
             single_iter_res.is_err(),
@@ -4471,5 +5186,339 @@ mod tests {
                 code: FaultCode::NewtonDivergenceAtMinDt,
             }
         );
+    }
+
+    fn stage22_cfg() -> IslandConfig {
+        IslandConfig {
+            cshunt_f: 0.0,
+            nominal_branch_gmin: 1e-12,
+            startup_ramp_fs: DEFAULT_STARTUP_RAMP_FS,
+            initial_dt_fs: 1_000_000_000, // 1 us
+            max_newton_iters: 30,
+        }
+    }
+
+    fn build_motor_flyback_island(with_diode: bool) -> (MnaIsland, usize, usize) {
+        let mut b = IslandBuilder::new(0, NetId(0), stage22_cfg());
+        let n_batt = NetId(1);
+        let n_motor = NetId(2);
+        b.add_battery_dc_with_esr(n_batt, NetId(0), 9.0, 0.1, 0.0, 0.0);
+        let switch_idx = b.add_switch_tactile_spst(n_batt, n_motor, true, 0.05, 0.0, 0.0);
+        let motor_idx = b.add_dc_motor(
+            n_motor,
+            NetId(0),
+            2.0,  // R_arm
+            5e-3, // inductance
+            1e-9, // parasitic cap
+            0.05, // K_t
+            0.05, // K_e
+            1e-5, // J_rotor
+            1e-3, // B_visc
+            6.0,  // V_arc
+            0.0,
+            0.0,
+        );
+        if with_diode {
+            b.add_diode_silicon(
+                NetId(0),
+                n_motor,
+                DiodeModelParams::preset_1n4007(),
+                0.0,
+                0.0,
+            );
+        }
+        (b.build(), switch_idx, motor_idx)
+    }
+
+    /// Advances to `t_target_fs`, asserting every step succeeds and tracking
+    /// the signed min/max of `sol_np1[1]` (the motor-pos node in flyback
+    /// circuits). Callers must first advance past the switch ramp so the
+    /// pre-opening ~9 V terminal voltage is not mistaken for a spike.
+    fn advance_tracking_extrema(
+        island: &mut MnaIsland,
+        t_target_fs: u128,
+        max_steps: usize,
+    ) -> (f64, f64) {
+        let mut steps = 0;
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
+        while island.island_time_fs < t_target_fs {
+            assert!(steps < max_steps, "exceeded max_steps={max_steps}");
+            let remaining = t_target_fs - island.island_time_fs;
+            if remaining < u128::from(island.current_dt_fs) {
+                let _ = island
+                    .breakpoints
+                    .schedule(t_target_fs, island.island_time_fs);
+            }
+            assert!(
+                island.step().is_ok(),
+                "step failed at t={}",
+                island.island_time_fs
+            );
+            v_min = v_min.min(island.sol_np1[1]);
+            v_max = v_max.max(island.sol_np1[1]);
+            steps += 1;
+        }
+        (v_min, v_max)
+    }
+
+    #[test]
+    fn dc_motor_spins_up_and_runtime_state_tracks() {
+        let (mut island, _switch_idx, motor_idx) = build_motor_flyback_island(false);
+        advance_until(&mut island, 200_000_000_000_000, 200_000); // 200 ms
+        let st = island.dc_motor_runtime_state(motor_idx).unwrap();
+        assert!(st.omega_rad_s > 50.0, "omega={}", st.omega_rad_s);
+        assert!(st.winding_inductor.phi.is_finite());
+        assert!(st.parasitic_cap.q.is_finite());
+        assert!(st.rotor_angle_rad >= 0.0 && st.rotor_angle_rad < std::f64::consts::TAU);
+        assert_eq!(island.status, IslandStatus::RunningNominal);
+        // Non-motor device index returns None.
+        assert!(island.dc_motor_runtime_state(999).is_none());
+    }
+
+    #[test]
+    fn motor_flyback_without_diode_hits_arcing_clamp_and_decays() {
+        let (mut island, switch_idx, motor_idx) = build_motor_flyback_island(false);
+        advance_until(&mut island, 200_000_000_000_000, 200_000); // spin up, 200 ms
+        assert!(
+            island
+                .dc_motor_runtime_state(motor_idx)
+                .unwrap()
+                .omega_rad_s
+                > 50.0,
+            "motor must be spinning before switch opens"
+        );
+        assert!(island.set_switch_spst_closed(switch_idx, false));
+        let t_open = island.island_time_fs;
+        // Skip the 5 us opening ramp (terminal voltage still near 9 V there).
+        advance_until(
+            &mut island,
+            t_open + u128::from(DEFAULT_SWITCH_RAMP_FS),
+            200_000,
+        );
+        let (v_min, _v_max) =
+            advance_tracking_extrema(&mut island, t_open + 35_000_000_000_000, 200_000);
+        assert!(
+            v_min < -6.0,
+            "flyback undershoot {v_min} V must reach V_arc=6 V"
+        );
+        assert!(
+            v_min > -30.0,
+            "flyback undershoot {v_min} V must stay bounded by the arc clamp"
+        );
+        advance_until(&mut island, t_open + 130_000_000_000_000, 200_000);
+        assert!(
+            island.sol_np1[1].abs() < 1.0,
+            "flyback must decay, |v|={}",
+            island.sol_np1[1]
+        );
+        let st = island.dc_motor_runtime_state(motor_idx).unwrap();
+        assert!(
+            st.omega_rad_s > 0.0,
+            "rotor must still coast, omega={}",
+            st.omega_rad_s
+        );
+        assert_eq!(island.status, IslandStatus::RunningNominal);
+    }
+
+    #[test]
+    fn motor_flyback_with_antiparallel_diode_clamps_overshoot() {
+        let (mut island, switch_idx, motor_idx) = build_motor_flyback_island(true);
+        advance_until(&mut island, 200_000_000_000_000, 200_000); // spin up, 200 ms
+        assert!(
+            island
+                .dc_motor_runtime_state(motor_idx)
+                .unwrap()
+                .omega_rad_s
+                > 50.0,
+            "motor must be spinning before switch opens"
+        );
+        assert!(island.set_switch_spst_closed(switch_idx, false));
+        let t_open = island.island_time_fs;
+        // Skip the 5 us opening ramp (terminal voltage still near 9 V there).
+        advance_until(
+            &mut island,
+            t_open + u128::from(DEFAULT_SWITCH_RAMP_FS),
+            200_000,
+        );
+        let (v_min, v_max) =
+            advance_tracking_extrema(&mut island, t_open + 35_000_000_000_000, 200_000);
+        assert!(
+            v_min < -0.3,
+            "diode should conduct during flyback, v_min={v_min}"
+        );
+        assert!(
+            v_min > -1.3,
+            "diode-clamped undershoot {v_min} V must stay near ~0.7-1.1 V"
+        );
+        // After winding current decays, the terminal settles at back-EMF
+        // (Ke * omega < 9 V); it must never overshoot the supply.
+        assert!(
+            v_max < 9.0,
+            "no positive overshoot after ramp, v_max={v_max}"
+        );
+        advance_until(&mut island, t_open + 130_000_000_000_000, 200_000);
+        assert!(
+            island
+                .dc_motor_runtime_state(motor_idx)
+                .unwrap()
+                .omega_rad_s
+                > 0.0,
+            "rotor must still coast"
+        );
+        assert_eq!(island.status, IslandStatus::RunningNominal);
+    }
+
+    #[test]
+    fn bench_supply_cv_then_cc_droop_and_setter_validation() {
+        let mut b = IslandBuilder::new(0, NetId(0), stage22_cfg());
+        let bench_idx = b.add_bench_supply(NetId(1), NetId(0), 5.0, 0.1, 0.1, 0.08, 0.08);
+        b.add_resistor(NetId(1), NetId(0), 100.0, 0.0, 0.0);
+        let mut island = b.build();
+        advance_until(&mut island, 5_000_000_000_000, 10_000); // 5 ms
+        assert!(
+            (island.sol_np1[0] - 5.0).abs() < 0.05,
+            "CV mode: v={}",
+            island.sol_np1[0]
+        );
+        assert!(!island.set_bench_supply_voltage(bench_idx, f64::NAN));
+        assert!(!island.set_bench_supply_current_limit(bench_idx, 0.0));
+        assert!(!island.set_bench_supply_current_limit(bench_idx, -1.0));
+        assert!(!island.set_bench_supply_voltage(999, 5.0));
+        assert!(island.set_bench_supply_current_limit(bench_idx, 0.01));
+        advance_until(&mut island, 10_000_000_000_000, 10_000);
+        assert!(
+            island.sol_np1[0] < 3.0,
+            "CC droop must pull output down, v={}",
+            island.sol_np1[0]
+        );
+        assert_eq!(island.status, IslandStatus::RunningNominal);
+    }
+
+    #[test]
+    fn electrolytic_charges_forward_and_holds_reverse_bias() {
+        let mut b = IslandBuilder::new(0, NetId(0), stage22_cfg());
+        b.add_battery_dc_with_esr(NetId(1), NetId(0), 5.0, 0.1, 0.0, 0.0);
+        b.add_capacitor_electrolytic(NetId(1), NetId(0), 100e-6, 25.0, 0.1, 0.08, 0.08);
+        let mut island = b.build();
+        advance_until(&mut island, 10_000_000_000_000, 10_000); // 10 ms
+        assert!(
+            island.cap_states[0].dv > 4.99,
+            "forward cap dv={}",
+            island.cap_states[0].dv
+        );
+        assert_eq!(island.status, IslandStatus::RunningNominal);
+
+        // Reverse bias: cap pos on ground, neg on the 5 V rail (V_cap = -5 V).
+        let mut b_rev = IslandBuilder::new(1, NetId(0), stage22_cfg());
+        b_rev.add_battery_dc_with_esr(NetId(1), NetId(0), 5.0, 0.1, 0.0, 0.0);
+        b_rev.add_capacitor_electrolytic(NetId(0), NetId(1), 100e-6, 25.0, 0.1, 0.08, 0.08);
+        let mut island_rev = b_rev.build();
+        advance_until(&mut island_rev, 2_000_000_000_000, 10_000); // 2 ms
+        // The smooth I_S,rev = 1e-14 A, N_rev = 1 exponential leakage cannot
+        // hold a full -5 V reverse bias: it clamps the cap voltage to a
+        // bounded negative value without faulting.
+        assert!(
+            island_rev.cap_states[0].dv < -0.1,
+            "reverse leakage must conduct, cap dv={}",
+            island_rev.cap_states[0].dv
+        );
+        assert!(
+            island_rev.cap_states[0].dv > -2.0,
+            "reverse leakage must clamp, cap dv={}",
+            island_rev.cap_states[0].dv
+        );
+        assert_eq!(island_rev.status, IslandStatus::RunningNominal);
+    }
+
+    #[test]
+    fn switch_spst_ramp_and_spdt_throw_switching() {
+        let mut b = IslandBuilder::new(0, NetId(0), stage22_cfg());
+        b.add_battery_dc_with_esr(NetId(1), NetId(0), 5.0, 0.1, 0.0, 0.0);
+        let spst_idx = b.add_switch_tactile_spst(NetId(1), NetId(2), false, 0.05, 0.0, 0.0);
+        b.add_resistor(NetId(2), NetId(0), 1_000.0, 0.0, 0.0);
+        let spdt_idx = b.add_switch_spdt(NetId(1), NetId(3), NetId(4), true, 0.05, 0.0, 0.0, 0.0);
+        b.add_resistor(NetId(3), NetId(0), 1_000.0, 0.0, 0.0);
+        b.add_resistor(NetId(4), NetId(0), 1_000.0, 0.0, 0.0);
+        let mut island = b.build();
+        // Node indices: 0=batt, 1=spst load, 2=spdt A, 3=spdt B.
+        advance_until(&mut island, 1_000_000_000_000, 10_000); // 1 ms
+        assert!(
+            island.sol_np1[1] < 1e-6,
+            "open SPST load v={}",
+            island.sol_np1[1]
+        );
+        assert!(
+            island.sol_np1[2] > 4.9,
+            "SPDT throw A v={}",
+            island.sol_np1[2]
+        );
+        assert!(
+            island.sol_np1[3] < 1e-6,
+            "SPDT throw B open v={}",
+            island.sol_np1[3]
+        );
+        assert!(
+            island.set_switch_spst_closed(spst_idx, false),
+            "idempotent open"
+        );
+        assert!(
+            island.set_switch_spdt_throw(spdt_idx, 0),
+            "idempotent throw A"
+        );
+        assert!(
+            !island.set_switch_spdt_throw(spdt_idx, 2),
+            "throw > 1 rejected"
+        );
+        assert!(island.set_switch_spst_closed(spst_idx, true));
+        assert!(island.set_switch_spdt_throw(spdt_idx, 1));
+        advance_until(&mut island, 2_000_000_000_000, 10_000);
+        assert!(
+            island.sol_np1[1] > 4.9,
+            "closed SPST load v={}",
+            island.sol_np1[1]
+        );
+        assert!(
+            island.sol_np1[2] < 1e-6,
+            "SPDT throw A open v={}",
+            island.sol_np1[2]
+        );
+        assert!(
+            island.sol_np1[3] > 4.9,
+            "SPDT throw B v={}",
+            island.sol_np1[3]
+        );
+        assert_eq!(island.status, IslandStatus::RunningNominal);
+    }
+
+    #[test]
+    fn invalid_island_config_faults_instead_of_masking() {
+        let mut cfg = stage22_cfg();
+        cfg.cshunt_f = f64::NAN;
+        let mut b = IslandBuilder::new(0, NetId(0), cfg);
+        b.add_battery_dc_with_esr(NetId(1), NetId(0), 5.0, 0.1, 0.0, 0.0);
+        let mut island = b.build();
+        assert!(island.step().is_err());
+        assert_eq!(
+            island.status,
+            IslandStatus::FaultPaused {
+                offending_device: None,
+                code: FaultCode::SingularJacobianMatrix,
+            }
+        );
+
+        let mut cfg2 = stage22_cfg();
+        cfg2.nominal_branch_gmin = -1e-12;
+        let mut b2 = IslandBuilder::new(1, NetId(0), cfg2);
+        b2.add_battery_dc_with_esr(NetId(1), NetId(0), 5.0, 0.1, 0.0, 0.0);
+        let mut island2 = b2.build();
+        assert!(island2.step().is_err());
+        assert!(matches!(
+            island2.status,
+            IslandStatus::FaultPaused {
+                code: FaultCode::SingularJacobianMatrix,
+                ..
+            }
+        ));
     }
 }

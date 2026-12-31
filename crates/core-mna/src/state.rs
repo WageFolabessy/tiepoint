@@ -46,6 +46,27 @@ pub struct BjtRuntimeState {
 const _: () = assert!(std::mem::size_of::<BjtRuntimeState>() == 64);
 const _: () = assert!(std::mem::align_of::<BjtRuntimeState>() == 8);
 
+/// Runtime state for a brushed DC motor coupled inside the MNA matrix
+/// (`SCHEMA.md` §4.B).
+///
+/// `winding_inductor` and `parasitic_cap` mirror the gauge-invariant branch
+/// histories of the winding branch and the parallel parasitic capacitance;
+/// `l_mech` / `net_torque_nm` carry the angular-momentum state and its
+/// derivative history used by the TR-BDF2 trapezoidal stage.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DcMotorRuntimeState {
+    pub winding_inductor: InductorBranchState,
+    pub parasitic_cap: CapacitorBranchState,
+    pub omega_rad_s: f64,
+    pub l_mech: f64,
+    pub net_torque_nm: f64,
+    pub rotor_angle_rad: f64,
+}
+
+const _: () = assert!(std::mem::size_of::<DcMotorRuntimeState>() == 80);
+const _: () = assert!(std::mem::align_of::<DcMotorRuntimeState>() == 8);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,6 +87,20 @@ mod tests {
         assert_eq!(ind.phi, 0.0);
         assert_eq!(ind.i_l, 0.0);
         assert_eq!(ind.v_l, 0.0);
+    }
+
+    #[test]
+    fn dc_motor_runtime_state_layout_and_default() {
+        assert_eq!(std::mem::size_of::<DcMotorRuntimeState>(), 80);
+        assert_eq!(std::mem::align_of::<DcMotorRuntimeState>(), 8);
+
+        let motor = DcMotorRuntimeState::default();
+        assert_eq!(motor.winding_inductor, InductorBranchState::default());
+        assert_eq!(motor.parasitic_cap, CapacitorBranchState::default());
+        assert_eq!(motor.omega_rad_s, 0.0);
+        assert_eq!(motor.l_mech, 0.0);
+        assert_eq!(motor.net_torque_nm, 0.0);
+        assert_eq!(motor.rotor_angle_rad, 0.0);
     }
 
     #[test]

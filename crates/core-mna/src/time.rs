@@ -38,6 +38,25 @@ pub const ABSTOL_RATE_PHI: f64 = 1e-5;
 /// Rate tolerance for DC motor angular momentum (N*m).
 pub const ABSTOL_RATE_LMECH: f64 = 1e-6;
 
+/// Absolute angular-velocity tolerance for the `MechanicalOmega` Newton row
+/// (rad/s).
+pub const OMEGA_ABSTOL: f64 = 1e-6;
+
+/// 3-point TR-BDF2 quadrature weight at `t_n` (`SPEC.md` §2.C).
+#[allow(clippy::excessive_precision)]
+pub const QUAD_W0: f64 = 0.21548220313557540;
+
+/// 3-point TR-BDF2 quadrature weight at `t_{n+gamma}` (`SPEC.md` §2.C).
+#[allow(clippy::excessive_precision)]
+pub const QUAD_W_GAMMA: f64 = 0.68688672392660710;
+
+/// 3-point TR-BDF2 quadrature weight at `t_{n+1}` (`SPEC.md` §2.C).
+#[allow(clippy::excessive_precision)]
+pub const QUAD_W1: f64 = 0.09763107293781750;
+
+/// Default mechanical switch contact micro-ramp duration: 5 us.
+pub const DEFAULT_SWITCH_RAMP_FS: u64 = 5_000_000_000;
+
 /// TR-BDF2 stage split `gamma = 2 - sqrt(2)`.
 #[allow(clippy::excessive_precision)]
 pub const TR_BDF2_GAMMA: f64 = 0.58578643762690495120_f64;
